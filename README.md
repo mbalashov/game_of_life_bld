@@ -90,7 +90,7 @@ the top toolbar.
 | `space` | Start/Stop |
 | `n` | next generation |
 | `s` | seed (random seeding at the view center) |
-| `p` | place the selected pattern at the center |
+| `p` | two-stage placement: the preview follows the mouse, LMB puts, RMB rotates, esc cancels |
 | `i` | import a pattern from text |
 | `P` | print the cells to `cells.txt` |
 | `r` | reset |
@@ -119,7 +119,7 @@ add/replace and place, `esc` — cancel.
 
 - The TUI grid is drawn as text: living cells are `█`, the cursor is `▓`, the axes
   are `┊`/`┈`. The GUI grid fills the whole window next to the panels (`paint_rect`);
-  a cell is 4..64 px (4 px floor, doubling zoom); panning shifts the center in cells.
+  a cell is 1..64 px (1 px floor, doubling zoom, 8 px at start); panning shifts the center in cells.
 - `Print` writes the cell list to `cells.txt`: in a TUI/GUI app a stdout write
   would be lost on exit.
 - The Save/Load buttons work completely (in the original tkinter version they did

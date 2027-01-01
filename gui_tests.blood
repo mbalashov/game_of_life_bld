@@ -43,6 +43,17 @@ test "toolbar buttons drive the model" {
         assert s.grid.get_cell_count() > 0
         assert s.status.contains("seeded")
         w.input_with(mut s, ui.Input.Activate { id: toolbar.child("put") }, gui_draw, on_gui)
+        assert s.placing
+        // LMB click at the board center puts the preview there
+        let .Some(board_r) = w.rect_of(ui.key("root").child("main").child("board")) else {
+            assert false
+            return
+        }
+        let cx: f32 = board_r.x + board_r.w / 2.0
+        let cy: f32 = board_r.y + board_r.h / 2.0
+        w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, gui_draw, on_gui)
+        w.input_with(mut s, ui.Input.Up { x: cx, y: cy }, gui_draw, on_gui)
+        assert !s.placing
         assert s.grid.cells.contains(game_of_life.Cell { x: -1, y: -1 })
         assert s.status.contains("placed")
         w.input_with(mut s, ui.Input.Activate { id: toolbar.child("run") }, gui_draw, on_gui)
@@ -97,7 +108,7 @@ test "zoom keys are bounded from 4 px up to 64 px per cell" {
             w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '+' }, mods: ui.Mods {} }, gui_draw, on_gui)
             i += 1
         }
-        assert s.zoom == 16
+        assert s.zoom == 64
         let j: u64 = 0
         while j < 6 {
             w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '-' }, mods: ui.Mods {} }, gui_draw, on_gui)
@@ -155,10 +166,10 @@ test "board drag pans the view and suppresses the click" {
         let cx: f32 = board_r.x + board_r.w / 2.0
         let cy: f32 = board_r.y + board_r.h / 2.0
         w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, gui_draw, on_gui)
-        // drag 40 pt left: the view moves 2 cells right (40 / 16 truncated)
+        // drag 40 pt left: the view moves 5 cells right (40 / 8 truncated)
         w.input_with(mut s, ui.Input.Move { x: cx - 40.0, y: cy }, gui_draw, on_gui)
         w.input_with(mut s, ui.Input.Up { x: cx - 40.0, y: cy }, gui_draw, on_gui)
-        assert s.cx == 2
+        assert s.cx == 5
         assert s.grid.get_cell_count() == 0
     }
 }
@@ -175,9 +186,9 @@ test "wheel over the board zooms" {
         let cx: f32 = board_r.x + board_r.w / 2.0
         let cy: f32 = board_r.y + board_r.h / 2.0
         w.input_with(mut s, ui.Input.Wheel { x: cx, y: cy, dy: -1.0 }, gui_draw, on_gui)
-        assert s.zoom == 8
+        assert s.zoom == 16
         w.input_with(mut s, ui.Input.Wheel { x: cx, y: cy, dy: 1.0 }, gui_draw, on_gui)
-        assert s.zoom == 4
+        assert s.zoom == 8
     }
 }
 
@@ -368,5 +379,57 @@ test "draw renders the toolbar, the board and the panel" {
             return
         }
         assert panel_r.w == GUI_PANEL_W
+    }
+}
+
+test "placement preview follows the mouse and a drag does not put" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let toolbar = ui.key("root").child("toolbar")
+        w.input_with(mut s, ui.Input.Activate { id: toolbar.child("put") }, gui_draw, on_gui)
+        assert s.placing
+        let .Some(board_r) = w.rect_of(ui.key("root").child("main").child("board")) else {
+            assert false
+            return
+        }
+        // hovering moves the preview anchor
+        let hx: f32 = board_r.x + 10.0
+        let hy: f32 = board_r.y + 10.0
+        w.input_with(mut s, ui.Input.Move { x: hx, y: hy }, gui_draw, on_gui)
+        assert s.place_cx != 0 || s.place_cy != 0
+        // a drag moves the preview but does not put
+        w.input_with(mut s, ui.Input.Down { x: hx, y: hy }, gui_draw, on_gui)
+        w.input_with(mut s, ui.Input.Move { x: hx + 30.0, y: hy }, gui_draw, on_gui)
+        w.input_with(mut s, ui.Input.Up { x: hx + 30.0, y: hy }, gui_draw, on_gui)
+        assert s.placing
+        assert s.grid.get_cell_count() == 0
+        // esc cancels the placement
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert !s.placing
+        assert s.status.contains("cancelled")
+    }
+}
+
+test "right-click rotates the preview and the commit puts it rotated" {
+    provide { std.sys.Host } {
+        let s = sample()
+        s.placing = true
+        s.place_rot = 0
+        let cmds: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        let _ = gui_on(mut s, GuiMsg.RotatePreview, move cmds)
+        assert s.place_rot == 1
+        // put the once-rotated GLIDER at (0, 0): (x, y) -> (-y, x)
+        s.dragging = true
+        s.dragged = false
+        let bw: f32 = gui_board_w(GUI_WIN_W)
+        let bh: f32 = gui_board_h(GUI_WIN_H)
+        let cmds2: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        gui_on(mut s, GuiMsg.BoardUp { x: bw / 2.0, y: bh / 2.0, w: bw, h: bh }, move cmds2)
+        assert !s.placing
+        assert s.grid.cells.contains(game_of_life.Cell { x: 3, y: 0 })
+        assert s.grid.cells.contains(game_of_life.Cell { x: 1, y: 1 })
+        assert s.status.contains("rotated")
     }
 }

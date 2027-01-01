@@ -29,10 +29,9 @@ const GUI_STATS_H: f32 = 22.0
 const GUI_HINT_H: f32 = 40.0
 const GUI_PANEL_W: f32 = 224.0
 
-// cell edge: the zoom multiplier over a 4 px floor (zoom 1..16, doubling)
-const GUI_CELL_MIN: f32 = 4.0
+// cell edge in px: the zoom value itself (1..64 px, doubling); 8 px at start
 const GUI_ZOOM_MIN: u64 = 1
-const GUI_ZOOM_MAX: u64 = 16
+const GUI_ZOOM_MAX: u64 = 64
 
 const GUI_SEED_COUNT_DEFAULT: u64 = 500
 const GUI_SEED_RADIUS_DEFAULT: i64 = 20
@@ -42,7 +41,7 @@ const GUI_SEED_RADIUS_CAP: i64 = 1000
 // a drag must travel this far (pt) before it counts as a pan, not a click
 const GUI_DRAG_SLOP: f32 = 3.0
 
-const GUI_HINT: str = "space start/stop  n next  s seed  p put  r reset  c center  i import  P print  [ ] pattern  , . seed count  < > radius  +- zoom  ctrl+t auto-stop  ctrl+s save  ctrl+o load  q quit | mouse: click toggle, drag pan, wheel zoom"
+const GUI_HINT: str = "space start/stop  n next  s seed  p place (LMB put, RMB rotate, esc cancel)  r reset  c center  i import  P print  [ ] pattern  , . seed count  < > radius  +- zoom  ctrl+t auto-stop  ctrl+s save  ctrl+o load  q quit | mouse: click toggle, drag pan, wheel zoom"
 const GUI_HINT_IMPORT: str = "O = live cell; lines separated by ; (pasted lines are split on spaces)"
 
 // ---- messages ----
@@ -72,9 +71,10 @@ pub enum GuiMsg {
     SeedCountStep { dir: i64 }
     SeedRadiusStep { dir: i64 }
     BoardDown { x: f32, y: f32 }
-    BoardMove { x: f32, y: f32 }
+    BoardMove { x: f32, y: f32, w: f32, h: f32 }
     BoardUp { x: f32, y: f32, w: f32, h: f32 }
     BoardWheel { dy: f32 }
+    RotatePreview
     Escape
     Quit
 }
@@ -102,6 +102,11 @@ pub struct GuiState {
     pub drag_y: f32,
     pub last_x: f32,
     pub last_y: f32,
+    // two-stage pattern placement (preview follows the mouse, LMB puts, RMB rotates)
+    pub placing: bool,
+    pub place_rot: u64,
+    pub place_cx: i64,
+    pub place_cy: i64,
     // import form
     pub importing: bool,
     pub import_name: str,
@@ -120,7 +125,7 @@ pub fn gui_initial(patterns: Vec<game_of_life.Pattern>, patterns_path: str) -> G
         tick_counter: 0,
         cx: 0,
         cy: 0,
-        zoom: 4,
+        zoom: 8,
         seed_count: GUI_SEED_COUNT_DEFAULT,
         seed_radius: GUI_SEED_RADIUS_DEFAULT,
         status: "",
@@ -130,6 +135,10 @@ pub fn gui_initial(patterns: Vec<game_of_life.Pattern>, patterns_path: str) -> G
         drag_y: 0.0,
         last_x: 0.0,
         last_y: 0.0,
+        placing: false,
+        place_rot: 0,
+        place_cx: 0,
+        place_cy: 0,
         importing: false,
         import_name: "",
         import_body: "",
@@ -150,7 +159,7 @@ pub fn gui_board_h(vh: f32) -> f32 {
 }
 
 pub fn gui_cell_pt(s: GuiState) -> f32 {
-    GUI_CELL_MIN * s.zoom.to_f32()
+    s.zoom.to_f32()
 }
 
 // board-local point -> grid cell (the inverse of the drawing mapping)
@@ -188,13 +197,48 @@ fn gui_seed_at_center(mut s: GuiState) {
     s.status = "seeded"
 }
 
-fn gui_put_selected(mut s: GuiState) {
+// the pattern cells rotated by `rot` quarter turns clockwise
+pub fn gui_rotated(p: game_of_life.Pattern, rot: u64) -> Vec<game_of_life.Cell> {
+    let cells: Vec<game_of_life.Cell> = Vec.new<game_of_life.Cell>()
+    for c in p.cells {
+        let cur: game_of_life.Cell = c
+        let i: u64 = 0
+        while i < rot {
+            cur = game_of_life.Cell { x: -cur.y, y: cur.x }
+            i += 1
+        }
+        cells.push(cur)
+    }
+    cells
+}
+
+// first stage: a semi-transparent preview follows the mouse over the board
+fn gui_start_place(mut s: GuiState) {
+    if s.patterns.len() == 0 {
+        s.status = "no patterns to place"
+        return
+    }
+    s.placing = true
+    s.place_rot = 0
+    s.place_cx = s.cx
+    s.place_cy = s.cy
+    s.status = "placing: mouse moves, LMB puts, RMB rotates, esc cancels"
+}
+
+// second stage: put the previewed pattern at its current position
+fn gui_commit_place(mut s: GuiState) {
     if s.selected < s.patterns.len() {
         let p: game_of_life.Pattern = s.patterns[s.selected]
-        let offset: game_of_life.Offset = game_of_life.Offset { dx: s.cx, dy: s.cy }
-        s.grid.put(offset, p.cells)
+        let cells = gui_rotated(p, s.place_rot)
+        s.grid.put(game_of_life.Offset { dx: s.place_cx, dy: s.place_cy }, cells)
+        s.placing = false
         let msg: str = "placed "
         msg.push(p.name)
+        if s.place_rot > 0 {
+            msg.push(" rotated ")
+            std.text.push_u64(mut msg, s.place_rot)
+            msg.push("x")
+        }
         s.status = msg
     }
 }
@@ -414,7 +458,12 @@ pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> 
         },
         GuiMsg.Step => gui_step_tick(mut s),
         GuiMsg.SeedGrid => gui_seed_at_center(mut s),
-        GuiMsg.PutPattern => gui_put_selected(mut s),
+        GuiMsg.PutPattern => gui_start_place(mut s),
+        GuiMsg.RotatePreview => {
+            if s.placing {
+                s.place_rot = (s.place_rot + 1) % 4
+            }
+        },
         GuiMsg.ResetGrid => gui_reset_grid(mut s),
         GuiMsg.CenterView => gui_center_view(mut s),
         GuiMsg.ZoomIn => gui_zoom_by(mut s, 1),
@@ -447,25 +496,38 @@ pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> 
             s.last_x = x
             s.last_y = y
         },
-        GuiMsg.BoardMove { x, y } => {
+        GuiMsg.BoardMove { x, y, w, h } => {
             if s.dragging {
                 let travel: f32 = std.f32.abs(x - s.drag_x) + std.f32.abs(y - s.drag_y)
                 if travel > GUI_DRAG_SLOP {
                     s.dragged = true
                 }
-                if s.dragged {
-                    // grid.py: move_grid — drag right moves the view left
-                    let cell: f32 = gui_cell_pt(s)
-                    s.cx += ((s.last_x - x) / cell).to_i64()
-                    s.cy += ((s.last_y - y) / cell).to_i64()
-                }
-                s.last_x = x
-                s.last_y = y
             }
+            if s.placing {
+                // the preview follows the mouse over the board
+                let cell: game_of_life.Cell = gui_point_to_cell(s, x, y, w, h)
+                s.place_cx = cell.x
+                s.place_cy = cell.y
+            } else if s.dragging && s.dragged {
+                // grid.py: move_grid — drag right moves the view left
+                let cell: f32 = gui_cell_pt(s)
+                s.cx += ((s.last_x - x) / cell).to_i64()
+                s.cy += ((s.last_y - y) / cell).to_i64()
+            }
+            s.last_x = x
+            s.last_y = y
         },
         GuiMsg.BoardUp { x, y, w, h } => {
-            // grid.py: a click (no movement) toggles the cell, and only while stopped
-            if s.dragging && !s.dragged && !s.running {
+            if s.placing {
+                // LMB click (no drag) puts the preview at its current position
+                if s.dragging && !s.dragged {
+                    let cell: game_of_life.Cell = gui_point_to_cell(s, x, y, w, h)
+                    s.place_cx = cell.x
+                    s.place_cy = cell.y
+                    gui_commit_place(mut s)
+                }
+            } else if s.dragging && !s.dragged && !s.running {
+                // grid.py: a click (no movement) toggles the cell, and only while stopped
                 let cell: game_of_life.Cell = gui_point_to_cell(s, x, y, w, h)
                 s.grid.toggle_cell(cell)
             }
@@ -479,6 +541,9 @@ pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> 
         GuiMsg.Escape => {
             if s.importing {
                 gui_cancel_import(mut s)
+            } else if s.placing {
+                s.placing = false
+                s.status = "placement cancelled"
             } else {
                 cmds.quit()
             }
@@ -534,6 +599,22 @@ fn gui_paint_board(s: GuiState, bw: f32, bh: f32, mut v: ui.View<GuiMsg>) {
             })
         }
     }
+    // the placement preview: the rotated pattern, semi-transparent, at its mouse position
+    if s.placing && s.selected < s.patterns.len() {
+        let ghost_ink: ui.Color = ui.Color.srgb(96u8, 200u8, 255u8, 0.45)
+        let cells = gui_rotated(s.patterns[s.selected], s.place_rot)
+        for c in cells {
+            let sx: f32 = bw / 2.0 + (s.place_cx + c.x - s.cx).to_f32() * cell
+            let sy: f32 = bh / 2.0 + (s.place_cy + c.y - s.cy).to_f32() * cell
+            if sx >= -cell && sx <= bw + cell && sy >= -cell && sy <= bh + cell {
+                let gap: f32 = if cell > 6.0 { 1.0 } else { 0.0 }
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(sx - cell / 2.0 + gap, sy - cell / 2.0 + gap, cell - 2.0 * gap, cell - 2.0 * gap)
+                    fill: ghost_ink
+                })
+            }
+        }
+    }
 }
 
 fn gui_board(s: GuiState, mut v: ui.View<GuiMsg>) {
@@ -556,9 +637,21 @@ fn gui_board(s: GuiState, mut v: ui.View<GuiMsg>) {
         let x: f32 = e.x
         let y: f32 = e.y
         match e.kind {
-            ui.InputKind.Down { .. } => .Send(.BoardDown { x, y }),
-            ui.InputKind.Move => .Send(.BoardMove { x, y }),
-            ui.InputKind.Up { .. } => .Send(.BoardUp { x, y, w: e.rect.w, h: e.rect.h }),
+            ui.InputKind.Down { button, .. } => {
+                if button is ui.Button.Right {
+                    .Send(.RotatePreview)
+                } else {
+                    .Send(.BoardDown { x, y })
+                }
+            },
+            ui.InputKind.Move => .Send(.BoardMove { x, y, w: e.rect.w, h: e.rect.h }),
+            ui.InputKind.Up { button } => {
+                if button is ui.Button.Left {
+                    .Send(.BoardUp { x, y, w: e.rect.w, h: e.rect.h })
+                } else {
+                    .Pass
+                }
+            },
             ui.InputKind.Wheel { dy, .. } => .Send(.BoardWheel { dy }),
             _ => .Pass,
         }
