@@ -55,3 +55,85 @@ test "garbage degrades to an empty library" {
     let wrong_shape: Vec<Pattern> = patterns_load("{\"a\": 1}") ?? Vec.new<Pattern>()
     assert wrong_shape.len() == 0
 }
+
+test "cli args parse into a pattern path and sets" {
+    let d: CliArgs = cli_parse(Vec.new<str>())
+    assert d.patterns_path == "./patterns.json"
+    assert d.sets.len() == 0
+    assert !d.help
+    let args: Vec<str> = Vec.new<str>()
+    args.push("--set")
+    args.push("giants")
+    args.push("./other.json")
+    let d2: CliArgs = cli_parse(args)
+    assert d2.patterns_path == "./other.json"
+    assert d2.sets.len() == 1
+    assert d2.sets[0] == "giants"
+    assert !d2.help
+    let h: Vec<str> = Vec.new<str>()
+    h.push("-h")
+    let d3: CliArgs = cli_parse(h)
+    assert d3.help
+    // a bare --set with no value is ignored
+    let e: Vec<str> = Vec.new<str>()
+    e.push("--set")
+    let d4: CliArgs = cli_parse(e)
+    assert d4.sets.len() == 0
+    // unknown flags are ignored and never become the pattern path
+    let f: Vec<str> = Vec.new<str>()
+    f.push("--bogus")
+    let d5: CliArgs = cli_parse(f)
+    assert d5.patterns_path == "./patterns.json"
+    assert d5.sets.len() == 0
+}
+
+test "the small methuselah classics are in the library" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("./patterns.json") ?? ""
+        let pats: Vec<Pattern> = patterns_load(text) ?? Vec.new<Pattern>()
+        let found: u64 = 0
+        for p in pats {
+            if p.name == "R_PENTOMINO" {
+                found += 1
+                assert p.cells.len() == 5
+            }
+            if p.name == "M_23334" {
+                found += 1
+                assert p.cells.len() == 12
+            }
+        }
+        assert found == 2
+    }
+}
+
+test "sets load from the sets directory" {
+    provide { std.sys.Host } {
+        // a missing set contributes nothing
+        let missing: Vec<str> = Vec.new<str>()
+        missing.push("no_such_set")
+        let none: Vec<Pattern> = sets_load(missing)
+        assert none.len() == 0
+        // one named set
+        let sp: Vec<str> = Vec.new<str>()
+        sp.push("spaceships")
+        let ships: Vec<Pattern> = sets_load(sp)
+        assert ships.len() == 5
+        assert ships[0].name == "LWSS"
+        assert ships[0].cells.len() == 9
+        // "all" expands to every shipped set
+        let all: Vec<str> = Vec.new<str>()
+        all.push("all")
+        let pats: Vec<Pattern> = sets_load(all)
+        assert pats.len() >= 11
+        let wanted: u64 = 0
+        for p in pats {
+            if p.name == "CAMBRIAN_EXPLOSION" {
+                wanted += 1
+            }
+            if p.name == "GARDEN_OF_EDEN" {
+                wanted += 1
+            }
+        }
+        assert wanted == 2
+    }
+}

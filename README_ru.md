@@ -19,7 +19,7 @@ Game of Life — клеточный автомат, придуманный ан�
 Нужны тулчейн Blood (проверен на v0.0.29) и Clang 16+.
 
 ```sh
-blood test    # тесты (69: модель, шаблоны, TUI, GUI)
+blood test    # тесты (75: модель, шаблоны, TUI, GUI)
 blood check   # статическая проверка
 blood lint    # линтер
 ```
@@ -29,13 +29,31 @@ blood lint    # линтер
 ```sh
 # TUI (терминал)
 blood build game_of_life.main -o ./life
-./life                    # библиотека шаблонов ./patterns.json
-./life my_patterns.json   # свой путь к файлу шаблонов
+./life                       # библиотека шаблонов ./patterns.json
+./life my_patterns.json      # свой путь к файлу шаблонов
+./life --set spaceships      # добавить альтернативный набор при запуске
+./life --set all             # добавить все наборы из ./sets/
 
 # GUI (нативное окно)
 blood build game_of_life.gui.main -o ./life-gui
 ./life-gui
+./life-gui --set all         # те же опции, что и у TUI
 ```
+
+### Наборы шаблонов
+
+`patterns.json` — основная библиотека (30 паттернов: глидеры, пушки, мезуселы,
+осцилляторы, R-пентомино, Queen Bee, 23334M, …). Альтернативные наборы лежат
+в `sets/*.json` в том же формате и подмешиваются к библиотеке при запуске
+через `--set NAME` (можно повторять) или `--set all`:
+
+| набор | содержимое |
+|---|---|
+| `spaceships` | LWSS, HWSS, Copperhead, Dart, Loafer |
+| `curios` | Garden of Eden (без предков), надпись «GAME OF LIFE», puffer train |
+| `giants` | Billiard Table, Breeder (Lobster), Cambrian Explosion — большие; смотри при зуме 1–2 px |
+
+Пропущенный или битый файл набора ни к чему не обязывает — приложение всё равно запустится.
 
 ### Рендерер GUI
 
@@ -75,7 +93,8 @@ blood build game_of_life.gui.main -o ./life-gui
 | `patterns_tests.blood` | тесты чтения/записи `patterns.json` |
 | `app_tests.blood` | headless-тесты TUI-слоя: события и отрисованные кадры |
 | `gui_tests.blood` | headless-тесты GUI-слоя: `ui.Scene` + `ui.FakeShell` без окна |
-| `patterns.json` | библиотека шаблонов (GLIDER, GLIDER_GUN, BUNNIES, …) |
+| `patterns.json` | библиотека шаблонов (GLIDER, GLIDER_GUN, BUNNIES, R_PENTOMINO, …) |
+| `sets/*.json` | альтернативные наборы шаблонов, подмешиваются через `--set` при запуске |
 
 ## Управление
 

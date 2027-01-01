@@ -49,10 +49,17 @@ fn push_json_string(mut s: str, t: str) {
 // instead of failing the whole file (the Python app ignores nothing, but a partial
 // file should still boot the TUI).
 pub fn patterns_load(text: str) -> Vec<Pattern> fails { std.json.Bad } {
-    let doc: std.json.Value = std.json.Value.parse(text)?
     let out: Vec<Pattern> = Vec.new<Pattern>()
+    patterns_load_into(mut out, text)?
+    out
+}
+
+// Same policy as patterns_load, appending into `out` instead of returning a
+// fresh library (lets callers merge several files without copying elements).
+pub fn patterns_load_into(mut out: Vec<Pattern>, text: str) fails { std.json.Bad } {
+    let doc: std.json.Value = std.json.Value.parse(text)?
     if !doc.is_array() {
-        return out
+        return
     }
     let n: u64 = doc.len()
     let i: u64 = 0
@@ -97,6 +104,80 @@ pub fn patterns_load(text: str) -> Vec<Pattern> fails { std.json.Bad } {
         }
         i += 1
     }
+}
+
+// ---- cli ----
+
+// Parsed command line. The first positional argument is the pattern file
+// (default ./patterns.json). Each --set NAME adds ./sets/NAME.json to the
+// library at startup; --set all adds every set found in ./sets/.
+pub struct CliArgs {
+    pub patterns_path: str,
+    pub sets: Vec<str>,
+    pub help: bool,
+}
+
+pub fn cli_parse(args: Vec<str>) -> CliArgs {
+    let patterns_path: str = "./patterns.json"
+    let sets: Vec<str> = Vec.new<str>()
+    let help: bool = false
+    let path_seen: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--set" {
+            if i + 1 < args.len() {
+                sets.push(args[i + 1].clone())
+                i += 1
+            }
+        } else if a == "--help" || a == "-h" {
+            help = true
+        } else if !a.starts_with("--") && !path_seen {
+            patterns_path = a.clone()
+            path_seen = true
+        }
+        i += 1
+    }
+    CliArgs { patterns_path, sets, help }
+}
+
+pub fn cli_usage() -> str {
+    "usage: life [options] [patterns.json]      (TUI)\n       life-gui [options] [patterns.json]  (GUI)\n\n  patterns.json   pattern library to load (default ./patterns.json)\n  --set NAME      also load the set ./sets/NAME.json at startup\n  --set all       also load every set found in ./sets/\n  -h, --help      print this help\n"
+}
+
+// ---- pattern sets ----
+
+// Load the sets named on the command line into `out`. "all" expands to
+// every *.json in ./sets/. A missing or broken file contributes nothing
+// instead of failing the boot (same policy as the main library file).
+pub fn sets_load_into(mut out: Vec<Pattern>, names: Vec<str>) needs { std.sys.Fs } {
+    for name in names {
+        if name == "all" {
+            let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("./sets") ?? Vec.new<std.sys.DirEntry>()
+            let j: u64 = 0
+            while j < entries.len() {
+                let e: std.sys.DirEntry = entries[j]
+                if e.name.ends_with(".json") {
+                    let path: str = "./sets/"
+                    path.push(e.name)
+                    let text: str = std.sys.Fs.read_text(path) ?? ""
+                    let _ = patterns_load_into(mut out, text) ?? ()
+                }
+                j += 1
+            }
+        } else {
+            let path: str = "./sets/"
+            path.push(name)
+            path.push(".json")
+            let text: str = std.sys.Fs.read_text(path) ?? ""
+            let _ = patterns_load_into(mut out, text) ?? ()
+        }
+    }
+}
+
+pub fn sets_load(names: Vec<str>) -> Vec<Pattern> needs { std.sys.Fs } {
+    let out: Vec<Pattern> = Vec.new<Pattern>()
+    sets_load_into(mut out, names)
     out
 }
 

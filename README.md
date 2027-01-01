@@ -19,7 +19,7 @@ interfaces:
 You need a Blood toolchain (verified on v0.0.29) and Clang 16+.
 
 ```sh
-blood test    # tests (69: model, patterns, TUI, GUI)
+blood test    # tests (75: model, patterns, TUI, GUI)
 blood check   # static check
 blood lint    # linter
 ```
@@ -29,13 +29,31 @@ The package has no `entry` value in `package.blood` — build the target explici
 ```sh
 # TUI (terminal)
 blood build game_of_life.main -o ./life
-./life                    # pattern library ./patterns.json
-./life my_patterns.json   # custom path to the pattern file
+./life                       # pattern library ./patterns.json
+./life my_patterns.json      # custom path to the pattern file
+./life --set spaceships      # add an alternative set at startup
+./life --set all             # add every set found in ./sets/
 
 # GUI (native window)
 blood build game_of_life.gui.main -o ./life-gui
 ./life-gui
+./life-gui --set all         # the same options as the TUI
 ```
+
+### Pattern sets
+
+`patterns.json` is the main library (30 patterns: gliders, guns, methuselahs,
+oscillators, R-pentomino, Queen Bee, 23334M, …). Alternative sets live in
+`sets/*.json` in the same format and are merged into the library at startup
+with `--set NAME` (repeatable) or `--set all`:
+
+| set | contents |
+|---|---|
+| `spaceships` | LWSS, HWSS, Copperhead, Dart, Loafer |
+| `curios` | Garden of Eden (no predecessors), the "GAME OF LIFE" text, a puffer train |
+| `giants` | Billiard Table, Breeder (Lobster), Cambrian Explosion — big; zoom out to 1–2 px to see them |
+
+A missing or broken set file contributes nothing; the app still boots.
 
 ### GUI renderer
 
@@ -78,7 +96,8 @@ On Linux, opening a window needs two external components:
 | `patterns_tests.blood` | `patterns.json` reading/writing tests |
 | `app_tests.blood` | headless TUI-layer tests: events and drawn frames |
 | `gui_tests.blood` | headless GUI-layer tests: `ui.Scene` + `ui.FakeShell` without a window |
-| `patterns.json` | pattern library (GLIDER, GLIDER_GUN, BUNNIES, …) |
+| `patterns.json` | pattern library (GLIDER, GLIDER_GUN, BUNNIES, R_PENTOMINO, …) |
+| `sets/*.json` | alternative pattern sets, merged with `--set` at startup |
 
 ## Controls
 
