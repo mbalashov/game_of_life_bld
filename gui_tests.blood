@@ -433,3 +433,27 @@ test "right-click rotates the preview and the commit puts it rotated" {
         assert s.status.contains("rotated")
     }
 }
+
+test "speed keys halve and double the generation tick within bounds" {
+    provide { std.sys.Host } {
+        let s = sample()
+        assert s.tick_ms == 100
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let i: u64 = 0
+        while i < 5 {
+            w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.PageUp, mods: ui.Mods {} }, gui_draw, on_gui)
+            i += 1
+        }
+        // 100 -> 50 -> 25 -> 12 -> 10 -> 10 (floor)
+        assert s.tick_ms == 10
+        let j: u64 = 0
+        while j < 8 {
+            w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.PageDown, mods: ui.Mods {} }, gui_draw, on_gui)
+            j += 1
+        }
+        // 10 -> 20 -> 40 -> 80 -> 160 -> 320 -> 640 -> 1000 -> 1000 (cap)
+        assert s.tick_ms == 1000
+        assert s.status.contains("speed:")
+    }
+}
