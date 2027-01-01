@@ -1,0 +1,205 @@
+namespace game_of_life
+
+// Conway's Game of Life: a pure port of the Python model (grid.py).
+// Drawing lives in app.blood; the grid here has no view dependency.
+
+@derive(Copy, Eq, Hash)
+pub struct Cell {
+    pub x: i64,
+    pub y: i64,
+}
+
+@derive(Copy)
+pub struct Offset {
+    pub dx: i64,
+    pub dy: i64,
+}
+
+// ---- cell arithmetic (the + / - overloads of grid.py) ----
+
+pub fn Cell.add(c: Cell, other: Cell) -> Cell {
+    Cell { x: c.x + other.x, y: c.y + other.y }
+}
+
+pub fn Cell.add_offset(c: Cell, o: Offset) -> Cell {
+    Cell { x: c.x + o.dx, y: c.y + o.dy }
+}
+
+pub fn Cell.sub(c: Cell, other: Cell) -> Cell {
+    Cell { x: c.x - other.x, y: c.y - other.y }
+}
+
+pub fn Cell.sub_offset(c: Cell, o: Offset) -> Cell {
+    Cell { x: c.x - o.dx, y: c.y - o.dy }
+}
+
+// "(x, y)" — the repr format of grid.py; used by Print.
+pub fn Cell.repr(c: Cell) -> str {
+    let s: str = "("
+    std.text.push_i64(mut s, c.x)
+    s.push(", ")
+    std.text.push_i64(mut s, c.y)
+    s.push(")")
+    s
+}
+
+// Truncating division towards zero (Python's int() semantics); b must be positive.
+fn tdiv(a: i64, b: i64) -> i64 {
+    if a >= 0 {
+        a / b
+    } else {
+        -((0 - a) / b)
+    }
+}
+
+// A random cell within the given radius (Cell.random_cell of grid.py): the distance
+// is uniform over 0..=radius, the angle uniform over 0..2pi, coordinates truncated.
+pub fn random_cell(mut r: std.rand.Rng, radius: i64) -> Cell {
+    let span: u64 = if radius < 0 { 1 } else { radius.to_u64() + 1 }
+    let dist: i64 = r.below(span).to_i64()
+    let angle: f64 = 2.0 * std.f64.PI * r.unit()
+    let x: i64 = std.f64.trunc(dist.to_f64() * std.f64.cos(angle)).to_i64()
+    let y: i64 = std.f64.trunc(dist.to_f64() * std.f64.sin(angle)).to_i64()
+    Cell { x, y }
+}
+
+// ---- the grid ----
+
+@derive(Copy)
+pub struct Counted {
+    pub cell: Cell,
+    pub n: i64,
+}
+
+pub struct Grid {
+    pub cells: Set<Cell>,
+    pub counter: i64,
+    pub diffs: Vec<i64>,
+    priv offs: Vec<Offset>,
+}
+
+pub const DIFFS_LEN: u64 = 10
+
+pub fn Grid.new() -> Grid {
+    // grid.py: OFFSETS — the eight neighbour offsets, row by row.
+    let offs: Vec<Offset> = Vec.new<Offset>()
+    offs.push(Offset { dx: -1, dy: -1 })
+    offs.push(Offset { dx: 0, dy: -1 })
+    offs.push(Offset { dx: 1, dy: -1 })
+    offs.push(Offset { dx: -1, dy: 0 })
+    offs.push(Offset { dx: 1, dy: 0 })
+    offs.push(Offset { dx: -1, dy: 1 })
+    offs.push(Offset { dx: 0, dy: 1 })
+    offs.push(Offset { dx: 1, dy: 1 })
+    let one: i64 = 1
+    Grid {
+        cells: Set.new<Cell>(),
+        counter: 0,
+        diffs: Vec.filled(DIFFS_LEN, one),
+        offs,
+    }
+}
+
+// grid.py: reset — clears the living cells. The view reset (cx/cy) is app.blood's job.
+pub fn Grid.reset(mut g: Grid) {
+    g.cells = Set.new<Cell>()
+}
+
+// grid.py: seed — count random cells within radius around offset.
+pub fn Grid.seed(mut g: Grid, mut r: std.rand.Rng, offset: Offset, count: u64, radius: i64) {
+    let i: u64 = 0
+    while i < count {
+        let c: Cell = random_cell(mut r, radius).add_offset(offset)
+        g.cells.insert(c)
+        i += 1
+    }
+}
+
+// grid.py: put — place a pattern (a list of cells) at offset.
+pub fn Grid.put(mut g: Grid, offset: Offset, pattern: Vec<Cell>) {
+    for c in pattern {
+        g.cells.insert(c.add_offset(offset))
+    }
+}
+
+// grid.py: toggle_cell
+pub fn Grid.toggle_cell(mut g: Grid, cell: Cell) {
+    if g.cells.contains(cell) {
+        let _ = g.cells.remove(cell)
+    } else {
+        let _ = g.cells.insert(cell)
+    }
+}
+
+// grid.py: _neighbours_count
+priv fn neighbours(g: Grid, c: Cell) -> i64 {
+    let n: i64 = 0
+    for o in g.offs {
+        if g.cells.contains(c.add_offset(o)) {
+            n += 1
+        }
+    }
+    n
+}
+
+// grid.py: next — one generation (named step: `next` is the Iter trait method) under the B3/S23 rules.
+pub fn Grid.step(mut g: Grid) {
+    let counts: Vec<Counted> = Vec.new<Counted>()
+    for c in g.cells.items_view() {
+        counts.push(Counted { cell: c, n: neighbours(g, c) })
+        for o in g.offs {
+            let cn: Cell = c.add_offset(o)
+            // grid.py records a dead neighbour only when it has living neighbours
+            let n: i64 = neighbours(g, cn)
+            if n > 0 {
+                counts.push(Counted { cell: cn, n })
+            }
+        }
+    }
+    for pair in counts {
+        let c: Cell = pair.cell
+        let n: i64 = pair.n
+        if !g.cells.contains(c) {
+            if n == 3 {
+                g.cells.insert(c)
+            }
+        } else {
+            if n < 2 || n > 3 {
+                g.cells.remove(c)
+            }
+        }
+    }
+    g.push_diff(g.cells.len().to_i64())
+}
+
+// grid.py: get_cell_count
+pub fn Grid.get_cell_count(g: Grid) -> i64 {
+    g.cells.len().to_i64()
+}
+
+// grid.py: is_stable — the population stopped changing: the last diffs sum to zero
+// and their total variation is small.
+pub fn Grid.is_stable(g: Grid) -> bool {
+    let sum: i64 = 0
+    let sumsq: i64 = 0
+    for d in g.diffs {
+        sum += d
+        sumsq += d * d
+    }
+    sum == 0 && sumsq < 10
+}
+
+// grid.py: _push_diff — remember the population delta, newest last: the window
+// shifts left (the oldest entry drops out) and the delta is appended.
+priv fn Grid.push_diff(mut g: Grid, count: i64) {
+    let diff: i64 = count - g.counter
+    let shifted: Vec<i64> = Vec.new<i64>()
+    let i: u64 = 1
+    while i < g.diffs.len() {
+        shifted.push(g.diffs[i])
+        i += 1
+    }
+    shifted.push(diff)
+    g.diffs = shifted
+    g.counter = count
+}

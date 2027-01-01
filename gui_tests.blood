@@ -1,0 +1,371 @@
+namespace game_of_life.gui
+
+// Headless tests for the GUI layer: the window never opens. draw and on are
+// driven through ui.Scene + ui.FakeShell (the approach pkg/ui's own tests use),
+// and the pure message logic through gui_on with a fresh ui.Cmds.
+// std.sys.Host is granted in each test body (only a program root may provide
+// it); the helpers ask for the services they use.
+
+fn glider_cells() -> Vec<game_of_life.Cell> {
+    let cells: Vec<game_of_life.Cell> = Vec.new<game_of_life.Cell>()
+    cells.push(game_of_life.Cell { x: -1, y: -1 })
+    cells.push(game_of_life.Cell { x: 0, y: -1 })
+    cells.push(game_of_life.Cell { x: 1, y: -1 })
+    cells.push(game_of_life.Cell { x: 1, y: -2 })
+    cells.push(game_of_life.Cell { x: 0, y: -3 })
+    cells
+}
+
+// a state with the GLIDER pattern loaded
+fn sample() -> GuiState needs { std.sys.Clock } {
+    let pats: Vec<game_of_life.Pattern> = Vec.new<game_of_life.Pattern>()
+    pats.push(game_of_life.Pattern { name: "GLIDER", cells: glider_cells() })
+    gui_initial(pats, "./patterns.json")
+}
+
+fn on_gui(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { std.sys.Fs } {
+    gui_on(mut s, move msg, move cmds)
+}
+
+fn open_scene() -> (ui.Scene<GuiMsg>, ui.FakeShell, ui.OutlineText) {
+    let w = ui.Scene.open<GuiMsg>(256, GUI_WIN_W, GUI_WIN_H)
+    w.prefer(.Instant)
+    (w, ui.FakeShell {}, ui.OutlineText {})
+}
+
+test "toolbar buttons drive the model" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let toolbar = ui.key("root").child("toolbar")
+        w.input_with(mut s, ui.Input.Activate { id: toolbar.child("seed") }, gui_draw, on_gui)
+        assert s.grid.get_cell_count() > 0
+        assert s.status.contains("seeded")
+        w.input_with(mut s, ui.Input.Activate { id: toolbar.child("put") }, gui_draw, on_gui)
+        assert s.grid.cells.contains(game_of_life.Cell { x: -1, y: -1 })
+        assert s.status.contains("placed")
+        w.input_with(mut s, ui.Input.Activate { id: toolbar.child("run") }, gui_draw, on_gui)
+        // the Python app ticks immediately on Start
+        assert s.running
+        assert s.tick_counter == 1
+        w.input_with(mut s, ui.Input.Activate { id: toolbar.child("run") }, gui_draw, on_gui)
+        assert !s.running
+        assert s.status.contains("stopped")
+    }
+}
+
+test "keyboard shortcuts mirror the buttons" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 's' }, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert s.grid.get_cell_count() > 0
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: 'n' }, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert s.tick_counter == 1
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Space, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert s.running
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Space, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert !s.running
+    }
+}
+
+test "seed settings keys adjust count and radius" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: ',' }, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert s.seed_count == 499
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '.' }, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert s.seed_count == 500
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '<' }, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert s.seed_radius == 19
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '>' }, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert s.seed_radius == 20
+    }
+}
+
+test "zoom keys are bounded to one square per cell up to eight" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let i: u64 = 0
+        while i < 6 {
+            w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '+' }, mods: ui.Mods {} }, gui_draw, on_gui)
+            i += 1
+        }
+        assert s.zoom == 8
+        let j: u64 = 0
+        while j < 6 {
+            w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '-' }, mods: ui.Mods {} }, gui_draw, on_gui)
+            j += 1
+        }
+        assert s.zoom == 1
+    }
+}
+
+// the board is 640x480 at zoom 1 (12 pt cells), so its center is cell (0, 0)
+test "board click toggles the cell under the pointer" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let .Some(board_r) = w.rect_of(ui.key("root").child("main").child("board")) else {
+            assert false
+            return
+        }
+        let cx: f32 = board_r.x + board_r.w / 2.0
+        let cy: f32 = board_r.y + board_r.h / 2.0
+        w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, gui_draw, on_gui)
+        w.input_with(mut s, ui.Input.Up { x: cx, y: cy }, gui_draw, on_gui)
+        assert s.grid.cells.contains(game_of_life.Cell { x: 0, y: 0 })
+    }
+}
+
+test "board click is refused while running" {
+    provide { std.sys.Host } {
+        let s = sample()
+        s.running = true
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let .Some(board_r) = w.rect_of(ui.key("root").child("main").child("board")) else {
+            assert false
+            return
+        }
+        let cx: f32 = board_r.x + board_r.w / 2.0
+        let cy: f32 = board_r.y + board_r.h / 2.0
+        w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, gui_draw, on_gui)
+        w.input_with(mut s, ui.Input.Up { x: cx, y: cy }, gui_draw, on_gui)
+        assert s.grid.get_cell_count() == 0
+    }
+}
+
+test "board drag pans the view and suppresses the click" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let .Some(board_r) = w.rect_of(ui.key("root").child("main").child("board")) else {
+            assert false
+            return
+        }
+        let cx: f32 = board_r.x + board_r.w / 2.0
+        let cy: f32 = board_r.y + board_r.h / 2.0
+        w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, gui_draw, on_gui)
+        // drag 40 pt left: the view moves 3 cells right (40 / 12 truncated)
+        w.input_with(mut s, ui.Input.Move { x: cx - 40.0, y: cy }, gui_draw, on_gui)
+        w.input_with(mut s, ui.Input.Up { x: cx - 40.0, y: cy }, gui_draw, on_gui)
+        assert s.cx == 3
+        assert s.grid.get_cell_count() == 0
+    }
+}
+
+test "wheel over the board zooms" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let .Some(board_r) = w.rect_of(ui.key("root").child("main").child("board")) else {
+            assert false
+            return
+        }
+        let cx: f32 = board_r.x + board_r.w / 2.0
+        let cy: f32 = board_r.y + board_r.h / 2.0
+        w.input_with(mut s, ui.Input.Wheel { x: cx, y: cy, dy: -1.0 }, gui_draw, on_gui)
+        assert s.zoom == 2
+        w.input_with(mut s, ui.Input.Wheel { x: cx, y: cy, dy: 1.0 }, gui_draw, on_gui)
+        assert s.zoom == 1
+    }
+}
+
+test "panel row click selects the pattern" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let cells: Vec<game_of_life.Cell> = Vec.new<game_of_life.Cell>()
+        cells.push(game_of_life.Cell { x: 0, y: 0 })
+        s.patterns.push(game_of_life.Pattern { name: "DOT", cells })
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let list = ui.key("root").child("main").child("panel").child("list")
+        w.input_with(mut s, ui.Input.Activate { id: list.index(1) }, gui_draw, on_gui)
+        assert s.selected == 1
+    }
+}
+
+test "the tick message advances only while running and re-arms the timer" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let cmds0: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        let out0 = gui_on(mut s, GuiMsg.Tick, move cmds0)
+        assert s.tick_counter == 0
+        assert ui.Cmds.is_empty(out0)
+        s.running = true
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: -1, y: 0 })
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 0, y: 0 })
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 1, y: 0 })
+        let cmds1: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        let out1 = gui_on(mut s, GuiMsg.Tick, move cmds1)
+        assert s.tick_counter == 1
+        // the running loop schedules the next generation
+        assert ui.Cmds.len(out1) == 1
+        assert s.grid.cells.contains(game_of_life.Cell { x: 0, y: -1 })
+    }
+}
+
+test "auto stop settles a still life" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 0, y: 0 })
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 1, y: 0 })
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 0, y: 1 })
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 1, y: 1 })
+        s.running = true
+        let i: u64 = 0
+        while i < 12 {
+            let cmds: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+            gui_on(mut s, GuiMsg.Tick, move cmds)
+            i += 1
+        }
+        assert !s.running
+        assert s.grid.get_cell_count() == 4
+        assert s.status.contains("auto stopped")
+    }
+}
+
+test "auto stop off keeps running" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 0, y: 0 })
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 1, y: 0 })
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 0, y: 1 })
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 1, y: 1 })
+        s.auto_stop = false
+        s.running = true
+        let i: u64 = 0
+        while i < 12 {
+            let cmds: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+            gui_on(mut s, GuiMsg.Tick, move cmds)
+            i += 1
+        }
+        assert s.running
+    }
+}
+
+test "import types a pattern through the fields, adds it and places it" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let toolbar = ui.key("root").child("toolbar")
+        w.input_with(mut s, ui.Input.Activate { id: toolbar.child("import") }, gui_draw, on_gui)
+        assert s.importing
+        // commit the import page so the next input can address its controls
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let import = ui.key("import")
+        w.input_with(mut s, ui.Input.Focus { id: import.child("name") }, gui_draw, on_gui)
+        let t: u32 = 84 // 'T'
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: t }, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert s.import_name == "T"
+        w.input_with(mut s, ui.Input.Focus { id: import.child("body") }, gui_draw, on_gui)
+        // "OO;O.O" typed as characters
+        let chars: Vec<u32> = Vec.new<u32>()
+        chars.push(79) // O
+        chars.push(79) // O
+        chars.push(59) // ;
+        chars.push(79) // O
+        chars.push(46) // .
+        chars.push(79) // O
+        for c in chars {
+            w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: c }, mods: ui.Mods {} }, gui_draw, on_gui)
+        }
+        assert s.import_body == "OO;O.O"
+        w.input_with(mut s, ui.Input.Activate { id: import.child("buttons").child("confirm") }, gui_draw, on_gui)
+        assert !s.importing
+        assert s.patterns.len() == 2
+        assert s.patterns[1].name == "T"
+        assert s.patterns[1].cells.len() == 4
+        assert s.selected == 1
+        // placed at the view center (0, 0)
+        assert s.grid.cells.contains(game_of_life.Cell { x: 1, y: 0 })
+        assert s.grid.cells.contains(game_of_life.Cell { x: 2, y: 1 })
+        assert s.status.contains("imported")
+    }
+}
+
+test "esc cancels the import" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let toolbar = ui.key("root").child("toolbar")
+        w.input_with(mut s, ui.Input.Activate { id: toolbar.child("import") }, gui_draw, on_gui)
+        // commit the import page so its own Escape binding is the one that fires
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert !s.importing
+        assert s.patterns.len() == 1
+        assert s.import_name == ""
+        assert s.status.contains("cancelled")
+    }
+}
+
+test "import without a name or cells is refused" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let toolbar = ui.key("root").child("toolbar")
+        w.input_with(mut s, ui.Input.Activate { id: toolbar.child("import") }, gui_draw, on_gui)
+        assert s.importing
+        // commit the import page so the next input can address its controls
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        w.input_with(mut s, ui.Input.Activate { id: ui.key("import").child("buttons").child("confirm") }, gui_draw, on_gui)
+        assert !s.importing
+        assert s.patterns.len() == 1
+        assert s.status.contains("needs")
+    }
+}
+
+test "P prints the cells to cells.txt" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 1, y: 2 })
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        let toolbar = ui.key("root").child("toolbar")
+        w.input_with(mut s, ui.Input.Activate { id: toolbar.child("print") }, gui_draw, on_gui)
+        assert s.status.contains("printed")
+        let content: str = std.sys.Fs.read_text("./cells.txt") ?? ""
+        assert content.contains("(1, 2)")
+    }
+}
+
+test "draw renders the toolbar, the board and the panel" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 0, y: 0 })
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 1, y: 0 })
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        assert w.node_count() > 20
+        let .Some(root_r) = w.rect_of(ui.key("root")) else {
+            assert false
+            return
+        }
+        assert root_r.w > 0.0 && root_r.h > 0.0
+        let .Some(board_r) = w.rect_of(ui.key("root").child("main").child("board")) else {
+            assert false
+            return
+        }
+        assert board_r.w == GUI_BOARD_W
+        assert board_r.h == GUI_BOARD_H
+        let .Some(panel_r) = w.rect_of(ui.key("root").child("main").child("panel")) else {
+            assert false
+            return
+        }
+        assert panel_r.w == GUI_PANEL_W
+    }
+}

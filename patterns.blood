@@ -1,0 +1,133 @@
+namespace game_of_life
+
+// The pattern library: the same patterns.json format as the Python app:
+// [{"name": "GLIDER", "coordinates": [[x, y], ...]}, ...]
+
+pub struct Pattern {
+    pub name: str,
+    pub cells: Vec<Cell>,
+}
+
+// ---- small string helpers ----
+
+fn char_str(cp: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_scalar(cp)
+    b.into_str_lossy()
+}
+
+fn hex_digit(v: u32) -> str {
+    if v < 10 {
+        char_str(48 + v)
+    } else {
+        char_str(87 + v)
+    }
+}
+
+fn push_json_string(mut s: str, t: str) {
+    s.push("\"")
+    for ch in t.chars() {
+        let cp: u32 = ch
+        if cp == 34 {
+            s.push("\\\"")
+        } else if cp == 92 {
+            s.push("\\\\")
+        } else if cp < 32 {
+            s.push("\\u00")
+            s.push(hex_digit(cp / 16))
+            s.push(hex_digit(cp % 16))
+        } else {
+            s.push(char_str(cp))
+        }
+    }
+    s.push("\"")
+}
+
+// ---- load ----
+
+// Read patterns from patterns.json text. Broken entries degrade to empty names/cells
+// instead of failing the whole file (the Python app ignores nothing, but a partial
+// file should still boot the TUI).
+pub fn patterns_load(text: str) -> Vec<Pattern> fails { std.json.Bad } {
+    let doc: std.json.Value = std.json.Value.parse(text)?
+    let out: Vec<Pattern> = Vec.new<Pattern>()
+    if !doc.is_array() {
+        return out
+    }
+    let n: u64 = doc.len()
+    let i: u64 = 0
+    while i < n {
+        let item: Option<std.json.Value> = try doc.at(i)
+        if item is .Some(v) {
+            let name: str = ""
+            let name_v: Option<std.json.Value> = try v.get("name")
+            if name_v is .Some(nv) {
+                if nv.as_str() is .Some(s) {
+                    name = s
+                }
+            }
+            let cells: Vec<Cell> = Vec.new<Cell>()
+            let coords: Option<std.json.Value> = try v.get("coordinates")
+            if coords is .Some(arr) && arr.is_array() {
+                let m: u64 = arr.len()
+                let j: u64 = 0
+                while j < m {
+                    let pair: Option<std.json.Value> = try arr.at(j)
+                    if pair is .Some(p) {
+                        let x: i64 = 0
+                        let y: i64 = 0
+                        let xv: Option<std.json.Value> = try p.at(0)
+                        if xv is .Some(x0) {
+                            if x0.as_i64() is .Some(xi) {
+                                x = xi
+                            }
+                        }
+                        let yv: Option<std.json.Value> = try p.at(1)
+                        if yv is .Some(y0) {
+                            if y0.as_i64() is .Some(yi) {
+                                y = yi
+                            }
+                        }
+                        cells.push(Cell { x, y })
+                    }
+                    j += 1
+                }
+            }
+            out.push(Pattern { name, cells })
+        }
+        i += 1
+    }
+    out
+}
+
+// ---- save ----
+
+// Serialize patterns back to patterns.json text (compact, like json.dump without indent).
+pub fn patterns_save(patterns: Vec<Pattern>) -> str {
+    let s: str = "["
+    let first: bool = true
+    for p in patterns {
+        if !first {
+            s.push(", ")
+        }
+        first = false
+        s.push("{\"name\": ")
+        push_json_string(mut s, p.name)
+        s.push(", \"coordinates\": [")
+        let cfirst: bool = true
+        for c in p.cells {
+            if !cfirst {
+                s.push(", ")
+            }
+            cfirst = false
+            s.push("[")
+            std.text.push_i64(mut s, c.x)
+            s.push(", ")
+            std.text.push_i64(mut s, c.y)
+            s.push("]")
+        }
+        s.push("]}")
+    }
+    s.push("]")
+    s
+}

@@ -1,0 +1,482 @@
+namespace game_of_life
+
+// Headless tests for the TUI layer: events are driven through handle_event and
+// handle_msg directly, frames are drawn through tui.TestApp — the same approach
+// as outliner-blood. std.sys.Host is granted in each test body (only the program
+// root may provide it); the helpers ask for the services they use.
+
+fn key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+fn mouse(kind: u8, button: u8, col: u32, row: u32) -> terminal.Event {
+    terminal.Event.Mouse { kind, button, col, row, mods: 0 }
+}
+
+// a state with the GLIDER pattern loaded, 80x24 viewport
+fn sample() -> AppState needs { std.sys.Clock } {
+    let pats: Vec<Pattern> = Vec.new<Pattern>()
+    let cells: Vec<Cell> = Vec.new<Cell>()
+    cells.push(Cell { x: -1, y: -1 })
+    cells.push(Cell { x: 0, y: -1 })
+    cells.push(Cell { x: 1, y: -1 })
+    cells.push(Cell { x: 1, y: -2 })
+    cells.push(Cell { x: 0, y: -3 })
+    pats.push(Pattern { name: "GLIDER", cells })
+    initial_state(pats, "./patterns.json", 24, 80)
+}
+
+fn send(ev: terminal.Event, mut s: AppState) -> tui.Action needs { std.sys.Fs } {
+    handle_event(ev, [], mut s)
+}
+
+fn blinker_into(mut s: AppState) {
+    let _ = s.grid.cells.insert(Cell { x: -1, y: 0 })
+    let _ = s.grid.cells.insert(Cell { x: 0, y: 0 })
+    let _ = s.grid.cells.insert(Cell { x: 1, y: 0 })
+}
+
+fn block_into(mut s: AppState) {
+    let _ = s.grid.cells.insert(Cell { x: 0, y: 0 })
+    let _ = s.grid.cells.insert(Cell { x: 1, y: 0 })
+    let _ = s.grid.cells.insert(Cell { x: 0, y: 1 })
+    let _ = s.grid.cells.insert(Cell { x: 1, y: 1 })
+}
+
+test "space toggles running and ticks immediately" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key(' ', 0), mut s)
+        assert s.running
+        // the Python app ticks right away on Start
+        assert s.tick_counter == 1
+        send(key(' ', 0), mut s)
+        assert !s.running
+    }
+}
+
+test "n steps one generation" {
+    provide { std.sys.Host } {
+        let s = sample()
+        blinker_into(mut s)
+        send(key('n', 0), mut s)
+        assert s.tick_counter == 1
+        // the horizontal blinker turned vertical
+        assert s.grid.cells.contains(Cell { x: 0, y: -1 })
+        assert s.grid.cells.contains(Cell { x: 0, y: 1 })
+        assert !s.grid.cells.contains(Cell { x: -1, y: 0 })
+    }
+}
+
+test "s seeds the grid" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key('s', 0), mut s)
+        let n: i64 = s.grid.get_cell_count()
+        assert n > 0
+        assert n <= 500
+    }
+}
+
+test "p puts the selected pattern at the view center" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key('p', 0), mut s)
+        assert s.grid.get_cell_count() == 5
+        // GLIDER cells at offset (0, 0)
+        assert s.grid.cells.contains(Cell { x: -1, y: -1 })
+        assert s.grid.cells.contains(Cell { x: 0, y: -3 })
+    }
+}
+
+test "brackets cycle the pattern selection with wrap" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let cells: Vec<Cell> = Vec.new<Cell>()
+        cells.push(Cell { x: 0, y: 0 })
+        s.patterns.push(Pattern { name: "DOT", cells })
+        send(key(']', 0), mut s)
+        assert s.selected == 1
+        send(key(']', 0), mut s)
+        assert s.selected == 0
+        send(key('[', 0), mut s)
+        assert s.selected == 1
+    }
+}
+
+test "arrows and hjkl move the cursor" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key(terminal.KEY_DOWN, 0), mut s)
+        assert s.cursor.y == 1
+        send(key(terminal.KEY_RIGHT, 0), mut s)
+        assert s.cursor.x == 1
+        send(key('h', 0), mut s)
+        assert s.cursor.x == 0
+        send(key('k', 0), mut s)
+        assert s.cursor.y == 0
+        send(key('j', 0), mut s)
+        send(key('l', 0), mut s)
+        assert s.cursor.x == 1 && s.cursor.y == 1
+    }
+}
+
+test "enter toggles the cell at the cursor" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key(terminal.KEY_ENTER, 0), mut s)
+        assert s.grid.cells.contains(Cell { x: 0, y: 0 })
+        send(key(terminal.KEY_ENTER, 0), mut s)
+        assert !s.grid.cells.contains(Cell { x: 0, y: 0 })
+    }
+}
+
+test "edits are refused while running" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key(' ', 0), mut s)
+        assert s.running
+        send(key(terminal.KEY_ENTER, 0), mut s)
+        assert s.grid.get_cell_count() == 0
+    }
+}
+
+test "zoom is bounded to one char per cell up to eight" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let i: u64 = 0
+        while i < 6 {
+            send(key('+', 0), mut s)
+            i += 1
+        }
+        assert s.zoom == 8
+        let j: u64 = 0
+        while j < 6 {
+            send(key('-', 0), mut s)
+            j += 1
+        }
+        assert s.zoom == 1
+    }
+}
+
+test "r resets the grid and recenters, c centers" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key('s', 0), mut s)
+        send(key('n', 0), mut s)
+        s.cx = 5
+        s.cy = -3
+        send(key('r', 0), mut s)
+        assert s.grid.get_cell_count() == 0
+        assert s.tick_counter == 0
+        assert s.cx == 0
+        assert s.cy == 0
+        assert !s.running
+        s.cx = 2
+        send(key('c', 0), mut s)
+        assert s.cx == 0
+    }
+}
+
+test "ctrl+t toggles auto stop" {
+    provide { std.sys.Host } {
+        let s = sample()
+        assert s.auto_stop
+        send(key('t', terminal.MOD_CTRL), mut s)
+        assert !s.auto_stop
+        send(key('t', terminal.MOD_CTRL), mut s)
+        assert s.auto_stop
+    }
+}
+
+test "comma and period adjust the seed count, angle brackets the radius" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key(',', 0), mut s)
+        assert s.seed_count == 499
+        send(key('.', 0), mut s)
+        assert s.seed_count == 500
+        send(key('<', 0), mut s)
+        assert s.seed_radius == 19
+        send(key('>', 0), mut s)
+        assert s.seed_radius == 20
+    }
+}
+
+test "seed settings are bounded at zero" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let i: u64 = 0
+        while i < 600 {
+            send(key(',', 0), mut s)
+            i += 1
+        }
+        assert s.seed_count == 0
+        let j: u64 = 0
+        while j < 30 {
+            send(key('<', 0), mut s)
+            j += 1
+        }
+        assert s.seed_radius == 0
+    }
+}
+
+test "q quits and ctrl+c exits cleanly" {
+    provide { std.sys.Host } {
+        let s = sample()
+        assert send(key('q', 0), mut s) == tui.Action.Quit
+        let s2 = sample()
+        assert send(key('c', terminal.MOD_CTRL), mut s2) == tui.Action.None
+    }
+}
+
+test "the tick message advances only while running" {
+    provide { std.sys.Host } {
+        let s = sample()
+        assert handle_msg(Msg.Tick, mut s) == tui.Action.None
+        assert s.tick_counter == 0
+        s.running = true
+        blinker_into(mut s)
+        assert handle_msg(Msg.Tick, mut s) == tui.Action.Redraw
+        assert s.tick_counter == 1
+        assert s.grid.cells.contains(Cell { x: 0, y: -1 })
+    }
+}
+
+test "auto stop settles a still life" {
+    provide { std.sys.Host } {
+        let s = sample()
+        block_into(mut s)
+        s.running = true
+        let i: u64 = 0
+        while i < 12 {
+            handle_msg(Msg.Tick, mut s)
+            i += 1
+        }
+        assert !s.running
+        assert s.grid.get_cell_count() == 4
+        assert s.status.contains("auto stopped")
+    }
+}
+
+test "auto stop off keeps running" {
+    provide { std.sys.Host } {
+        let s = sample()
+        block_into(mut s)
+        s.auto_stop = false
+        s.running = true
+        let i: u64 = 0
+        while i < 12 {
+            handle_msg(Msg.Tick, mut s)
+            i += 1
+        }
+        assert s.running
+    }
+}
+
+test "import types a pattern, adds it and places it" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key('i', 0), mut s)
+        assert s.importing
+        let t: u32 = 'T'
+        send(key(t, 0), mut s) // name
+        send(key(terminal.KEY_TAB, 0), mut s)
+        assert !s.import_on_name
+        let o: u32 = 'O'
+        send(key(o, 0), mut s)
+        send(key(o, 0), mut s) // the line "OO"
+        send(key('s', terminal.MOD_CTRL), mut s) // confirm
+        assert !s.importing
+        assert s.patterns.len() == 2
+        assert s.patterns[1].name == "T"
+        assert s.patterns[1].cells.len() == 2
+        assert s.selected == 1
+        // placed at the view center (0, 0)
+        assert s.grid.cells.contains(Cell { x: 0, y: 0 })
+        assert s.grid.cells.contains(Cell { x: 1, y: 0 })
+        assert s.status.contains("imported")
+    }
+}
+
+test "import replaces a pattern with the same name" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key('i', 0), mut s)
+        // type the name GLIDER
+        let letters: Vec<u32> = Vec.new<u32>()
+        letters.push('G')
+        letters.push('L')
+        letters.push('I')
+        letters.push('D')
+        letters.push('E')
+        letters.push('R')
+        for l in letters {
+            send(key(l, 0), mut s)
+        }
+        send(key(terminal.KEY_TAB, 0), mut s)
+        let o: u32 = 'O'
+        send(key(o, 0), mut s)
+        send(key('s', terminal.MOD_CTRL), mut s)
+        assert s.patterns.len() == 1 // replaced, not added
+        assert s.patterns[0].name == "GLIDER"
+        assert s.patterns[0].cells.len() == 1
+        assert s.status.contains("replaced")
+    }
+}
+
+test "esc cancels the import" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key('i', 0), mut s)
+        let x: u32 = 'x'
+        send(key(x, 0), mut s)
+        send(key(terminal.KEY_ESCAPE, 0), mut s)
+        assert !s.importing
+        assert s.patterns.len() == 1
+        assert s.import_name == ""
+        assert s.status.contains("cancelled")
+    }
+}
+
+test "import without a name or cells is refused" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key('i', 0), mut s)
+        send(key(terminal.KEY_TAB, 0), mut s)
+        let o: u32 = 'O'
+        send(key(o, 0), mut s)
+        send(key('s', terminal.MOD_CTRL), mut s)
+        assert !s.importing
+        assert s.patterns.len() == 1
+        assert s.status.contains("needs")
+    }
+}
+
+test "import backspace edits name and lines" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(key('i', 0), mut s)
+        let a: u32 = 'a'
+        let b: u32 = 'b'
+        send(key(a, 0), mut s)
+        send(key(b, 0), mut s)
+        send(key(terminal.KEY_BACKSPACE, 0), mut s)
+        assert s.import_name == "a"
+        send(key(terminal.KEY_ENTER, 0), mut s) // name -> body
+        let o: u32 = 'O'
+        send(key(o, 0), mut s)
+        send(key(terminal.KEY_ENTER, 0), mut s) // commit the line "O"
+        assert s.import_lines.len() == 1
+        send(key(terminal.KEY_BACKSPACE, 0), mut s) // empty cur -> drop the line
+        assert s.import_lines.len() == 0
+    }
+}
+
+test "resize updates the viewport" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let ev = terminal.Event.Resize { cols: 100, rows: 30, width: 0, height: 0, inband: false }
+        send(ev, mut s)
+        assert s.view_cols == 100
+        assert s.view_rows == 30
+    }
+}
+
+// 80x24 with one short pattern name: panel width 16, canvas 63x22,
+// so cell (0, 0) sits at screen column 31, row 12 (the top bar is row 0).
+test "mouse click toggles the cell under the cursor" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(mouse(terminal.MOUSE_PRESS, 0, 31, 12), mut s)
+        send(mouse(terminal.MOUSE_RELEASE, 0, 31, 12), mut s)
+        assert s.grid.cells.contains(Cell { x: 0, y: 0 })
+        assert s.cursor == Cell { x: 0, y: 0 }
+    }
+}
+
+test "mouse click is refused while running" {
+    provide { std.sys.Host } {
+        let s = sample()
+        s.running = true
+        send(mouse(terminal.MOUSE_PRESS, 0, 31, 12), mut s)
+        send(mouse(terminal.MOUSE_RELEASE, 0, 31, 12), mut s)
+        assert s.grid.get_cell_count() == 0
+    }
+}
+
+test "mouse drag pans the view" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(mouse(terminal.MOUSE_PRESS, 0, 31, 12), mut s)
+        send(mouse(terminal.MOUSE_DRAG, 0, 25, 12), mut s)
+        assert s.cx == 6
+        assert s.mouse_moved
+        // a drag suppresses the click-toggle on release
+        send(mouse(terminal.MOUSE_RELEASE, 0, 25, 12), mut s)
+        assert s.grid.get_cell_count() == 0
+    }
+}
+
+test "wheel zooms" {
+    provide { std.sys.Host } {
+        let s = sample()
+        send(mouse(terminal.MOUSE_SCROLL_UP, 0, 10, 10), mut s)
+        assert s.zoom == 2
+        send(mouse(terminal.MOUSE_SCROLL_DOWN, 0, 10, 10), mut s)
+        assert s.zoom == 1
+    }
+}
+
+test "panel click selects a pattern" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let cells: Vec<Cell> = Vec.new<Cell>()
+        cells.push(Cell { x: 0, y: 0 })
+        s.patterns.push(Pattern { name: "DOT", cells })
+        // the panel starts at column canvas_w + 1 = 64; row 1 is the header,
+        // row 2 the first item, row 3 the second
+        send(mouse(terminal.MOUSE_PRESS, 0, 64, 3), mut s)
+        assert s.selected == 1
+    }
+}
+
+test "P prints the cells to cells.txt" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let _ = s.grid.cells.insert(Cell { x: 1, y: 2 })
+        send(key('P', 0), mut s)
+        assert s.status.contains("printed")
+        let content: str = std.sys.Fs.read_text("./cells.txt") ?? ""
+        assert content.contains("(1, 2)")
+    }
+}
+
+test "draw renders the top bar, the canvas and the panel" {
+    provide { std.sys.Host } {
+        let s = sample()
+        let _ = s.grid.cells.insert(Cell { x: 0, y: 0 })
+        let _ = s.grid.cells.insert(Cell { x: 1, y: 0 })
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw(s, mut v) }
+        assert app.contains("Ticks:")
+        assert app.contains("Population: 2")
+        assert app.contains("GLIDER") // the selected pattern, marked with ">"
+        assert app.contains("█") // a living cell
+        assert app.contains("▓") // the cursor at (0, 0)
+        assert app.contains("space play") // the hint bar
+    }
+}
+
+test "draw shows the import page" {
+    provide { std.sys.Host } {
+        let s = sample()
+        s.importing = true
+        s.import_name = "T"
+        let app = tui.TestApp.new<Msg>(80, 24)
+        app.draw { mut v => draw(s, mut v) }
+        assert app.contains("Import pattern")
+        assert app.contains("name: T")
+        assert app.contains("ctrl+s put")
+    }
+}

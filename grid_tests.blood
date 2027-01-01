@@ -1,0 +1,213 @@
+namespace game_of_life
+
+// Model tests: a port of test_grid.py plus Grid coverage (the README #TODO).
+
+test "cell init" {
+    let cell: Cell = Cell { x: 1, y: 2 }
+    assert cell.x == 1
+    assert cell.y == 2
+}
+
+test "cell repr" {
+    let cell: Cell = Cell { x: 1, y: 2 }
+    assert cell.repr() == "(1, 2)"
+}
+
+test "cell eq" {
+    let cell1: Cell = Cell { x: 1, y: 2 }
+    let cell2: Cell = Cell { x: 1, y: 2 }
+    assert cell1 == cell2
+}
+
+test "cell hash" {
+    // equal cells hash equal: a Set keeps one of them
+    let set: Set<Cell> = Set.new<Cell>()
+    set.insert(Cell { x: 1, y: 2 })
+    set.insert(Cell { x: 1, y: 2 })
+    assert set.len() == 1
+}
+
+test "cell add" {
+    let cell1: Cell = Cell { x: 1, y: 2 }
+    let cell2: Cell = Cell { x: 3, y: 4 }
+    assert cell1.add(cell2) == Cell { x: 4, y: 6 }
+}
+
+test "cell add offset" {
+    let cell: Cell = Cell { x: 1, y: 2 }
+    assert cell.add_offset(Offset { dx: 3, dy: 4 }) == Cell { x: 4, y: 6 }
+}
+
+test "cell sub" {
+    let cell1: Cell = Cell { x: 1, y: 2 }
+    let cell2: Cell = Cell { x: 3, y: 4 }
+    assert cell1.sub(cell2) == Cell { x: -2, y: -2 }
+}
+
+test "random cell stays within radius" {
+    let r: std.rand.Rng = std.rand.seeded(7)
+    let i: u64 = 0
+    while i < 100 {
+        let cell: Cell = random_cell(mut r, 10)
+        assert cell.x >= -10
+        assert cell.x <= 10
+        assert cell.y >= -10
+        assert cell.y <= 10
+        i += 1
+    }
+}
+
+// ---- Grid ----
+
+fn blinker_grid() -> Grid {
+    let g: Grid = Grid.new()
+    g.cells.insert(Cell { x: -1, y: 0 })
+    g.cells.insert(Cell { x: 0, y: 0 })
+    g.cells.insert(Cell { x: 1, y: 0 })
+    g
+}
+
+fn block_grid() -> Grid {
+    let g: Grid = Grid.new()
+    g.cells.insert(Cell { x: 0, y: 0 })
+    g.cells.insert(Cell { x: 1, y: 0 })
+    g.cells.insert(Cell { x: 0, y: 1 })
+    g.cells.insert(Cell { x: 1, y: 1 })
+    g
+}
+
+fn glider_grid() -> Grid {
+    // the GLIDER pattern of patterns.json
+    let g: Grid = Grid.new()
+    g.cells.insert(Cell { x: -1, y: -1 })
+    g.cells.insert(Cell { x: 0, y: -1 })
+    g.cells.insert(Cell { x: 1, y: -1 })
+    g.cells.insert(Cell { x: 1, y: -2 })
+    g.cells.insert(Cell { x: 0, y: -3 })
+    g
+}
+
+test "blinker oscillates with period two" {
+    let g: Grid = blinker_grid()
+    g.step()
+    // horizontal bar becomes vertical
+    assert g.cells.contains(Cell { x: 0, y: -1 })
+    assert g.cells.contains(Cell { x: 0, y: 0 })
+    assert g.cells.contains(Cell { x: 0, y: 1 })
+    assert !g.cells.contains(Cell { x: -1, y: 0 })
+    assert g.get_cell_count() == 3
+    g.step()
+    assert g.cells.contains(Cell { x: -1, y: 0 })
+    assert g.cells.contains(Cell { x: 1, y: 0 })
+    assert g.get_cell_count() == 3
+}
+
+test "block is a still life" {
+    let g: Grid = block_grid()
+    let i: u64 = 0
+    while i < 12 {
+        g.step()
+        i += 1
+    }
+    assert g.get_cell_count() == 4
+    assert g.cells.contains(Cell { x: 0, y: 0 })
+    assert g.cells.contains(Cell { x: 1, y: 1 })
+}
+
+test "glider keeps its population and moves one cell per period" {
+    let g: Grid = glider_grid()
+    let before: Vec<Cell> = g.cells.items_view().to_vec()
+    let i: u64 = 0
+    while i < 4 {
+        g.step()
+        i += 1
+    }
+    assert g.get_cell_count() == 5
+    // the set equals the original translated by (1, 1) — same as the Python model
+    let shift: Offset = Offset { dx: 1, dy: 1 }
+    let matched: u64 = 0
+    for c in g.cells.items_view() {
+        let found: bool = false
+        for b in before {
+            if c == b.add_offset(shift) {
+                found = true
+            }
+        }
+        if found {
+            matched += 1
+        }
+    }
+    assert matched == 5
+}
+
+test "toggle cell adds and removes" {
+    let g: Grid = Grid.new()
+    let cell: Cell = Cell { x: 5, y: -3 }
+    g.toggle_cell(cell)
+    assert g.cells.contains(cell)
+    assert g.get_cell_count() == 1
+    g.toggle_cell(cell)
+    assert !g.cells.contains(cell)
+    assert g.get_cell_count() == 0
+}
+
+test "put places a pattern at the offset" {
+    let g: Grid = Grid.new()
+    let pattern: Vec<Cell> = Vec.new<Cell>()
+    pattern.push(Cell { x: 0, y: 0 })
+    pattern.push(Cell { x: 1, y: 0 })
+    g.put(Offset { dx: 10, dy: -2 }, pattern)
+    assert g.get_cell_count() == 2
+    assert g.cells.contains(Cell { x: 10, y: -2 })
+    assert g.cells.contains(Cell { x: 11, y: -2 })
+}
+
+test "seed stays within the radius around the offset" {
+    let g: Grid = Grid.new()
+    let r: std.rand.Rng = std.rand.seeded(99)
+    let offset: Offset = Offset { dx: 100, dy: 200 }
+    g.seed(mut r, offset, 50, 5)
+    let n: i64 = g.get_cell_count()
+    assert n > 0
+    assert n <= 50
+    for c in g.cells.items_view() {
+        assert c.x >= offset.dx - 5
+        assert c.x <= offset.dx + 5
+        assert c.y >= offset.dy - 5
+        assert c.y <= offset.dy + 5
+    }
+}
+
+test "reset clears the cells" {
+    let g: Grid = block_grid()
+    g.step()
+    g.reset()
+    assert g.get_cell_count() == 0
+}
+
+test "a fresh grid is not stable, a settled block is" {
+    let fresh: Grid = Grid.new()
+    assert !fresh.is_stable()
+    let g: Grid = block_grid()
+    let i: u64 = 0
+    while i < 11 {
+        g.step()
+        i += 1
+    }
+    assert g.is_stable()
+}
+
+test "population diffs are pushed newest last" {
+    let g: Grid = Grid.new()
+    g.cells.insert(Cell { x: 0, y: 0 })
+    g.step() // the lone cell dies
+    assert g.get_cell_count() == 0
+    // this step's delta: 0 - 0 (the counter was still empty)
+    assert g.diffs[g.diffs.len() - 1] == 0
+    // a blinker seeded without a step in between: the first delta is the whole
+    // population (the original grid.py behaves the same)
+    let b: Grid = blinker_grid()
+    b.step()
+    assert b.get_cell_count() == 3
+    assert b.diffs[b.diffs.len() - 1] == 3
+}

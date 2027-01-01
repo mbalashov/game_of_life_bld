@@ -1,0 +1,966 @@
+namespace game_of_life
+
+// TUI Game of Life: a terminal port of the tkinter app (controller.py, canvas.py,
+// life_ui.py). The model lives in grid.blood, the pattern library in patterns.blood.
+//
+// The canvas is drawn as text: living cells are blocks, the axes are dotted lines
+// through the origin, the keyboard cursor is a shaded block. Every input arrives
+// through handle_msg / handle_event (no focusable widgets), so the whole app is
+// testable headlessly — the same approach as outliner-blood.
+//
+// The game loop is a scoped background task that posts Msg.Tick through a channel;
+// RunConfig.tick_ms keeps the runtime's event loop awake so the ticks are drained.
+
+// ---- constants ----
+
+const TICK_MS: i64 = 100
+
+const EMPTY_CH: str = " "
+const CELL_CH: str = "█"
+const CURSOR_CH: str = "▓"
+const AXIS_V_CH: str = "┊"
+const AXIS_H_CH: str = "┈"
+const SEP_CH: str = "│"
+const CARET_CH: str = "▏"
+
+const ZOOM_MIN: u64 = 1
+const ZOOM_MAX: u64 = 8
+
+const SEED_COUNT_DEFAULT: u64 = 500
+const SEED_RADIUS_DEFAULT: i64 = 20
+const SEED_COUNT_CAP: i64 = 1000000
+const SEED_RADIUS_CAP: i64 = 1000
+
+const PANEL_MIN_W: u64 = 16
+
+const HINT_NAV: str = "space play  n next  s seed  p put  i import  P print  r reset  c center  [ ] pattern  arrows/hjkl cursor  enter toggle  +- zoom  ,. seed count  <> radius  ctrl+t auto-stop  ctrl+s save  ctrl+o load  q quit | mouse: click toggle, drag pan, wheel zoom"
+const HINT_IMPORT: str = "O = live cell  enter line  tab field  backspace edit  ctrl+s put  esc cancel"
+
+// keys (ctrl-chords; plain keys are matched by literal below)
+const KC: u32 = 'c'
+const KSAVE: u32 = 's'
+const KLOAD: u32 = 'o'
+const KAUTO: u32 = 't'
+
+// ---- messages ----
+
+@derive(Copy)
+pub enum Msg {
+    Tick
+}
+
+// ---- state ----
+
+pub struct AppState {
+    pub grid: Grid,
+    pub patterns: Vec<Pattern>,
+    pub patterns_path: str,
+    pub selected: u64,
+    pub running: bool,
+    pub auto_stop: bool,
+    pub tick_counter: u64,
+    pub cursor: Cell,
+    pub cx: i64,
+    pub cy: i64,
+    pub zoom: u64,
+    pub view_rows: u64,
+    pub view_cols: u64,
+    pub seed_count: u64,
+    pub seed_radius: i64,
+    pub status: str,
+    pub importing: bool,
+    pub import_name: str,
+    pub import_lines: Vec<str>,
+    pub import_cur: str,
+    pub import_on_name: bool,
+    pub mb1: bool,
+    pub mouse_moved: bool,
+    pub last_mx: u64,
+    pub last_my: u64,
+    pub rng: std.rand.Rng,
+}
+
+// ---- layout ----
+
+@derive(Copy)
+pub struct Layout {
+    pub canvas_w: u64,
+    pub canvas_h: u64,
+    pub panel_w: u64,
+}
+
+pub fn panel_width(s: AppState) -> u64 {
+    let longest: u64 = 8 // "Patterns"
+    for p in s.patterns {
+        let w: u64 = p.name.len() + 3 // marker + name + margin
+        if w > longest {
+            longest = w
+        }
+    }
+    let want: u64 = longest + 2
+    let w: u64 = std.num.max(std.num.min(want, s.view_cols / 3), PANEL_MIN_W)
+    let half: u64 = s.view_cols / 2
+    if w > half {
+        return half
+    }
+    w
+}
+
+pub fn layout(s: AppState) -> Layout {
+    let panel_w: u64 = panel_width(s)
+    let canvas_w: u64 = if s.view_cols > panel_w + 1 { s.view_cols - panel_w - 1 } else { 1 }
+    let canvas_h: u64 = if s.view_rows > 2 { s.view_rows - 2 } else { 1 }
+    Layout { canvas_w, canvas_h, panel_w }
+}
+
+// first visible pattern item (window around the selection)
+fn panel_start(s: AppState, lay: Layout) -> u64 {
+    let n: u64 = s.patterns.len()
+    let visible: u64 = if lay.canvas_h > 1 { lay.canvas_h - 1 } else { 1 }
+    if n <= visible {
+        return 0
+    }
+    let start: u64 = if s.selected >= visible / 2 { s.selected - visible / 2 } else { 0 }
+    let max_start: u64 = n - visible
+    if start > max_start {
+        return max_start
+    }
+    start
+}
+
+fn in_canvas(lay: Layout, mx: u64, my: u64) -> bool {
+    mx < lay.canvas_w && my >= 1 && my < 1 + lay.canvas_h
+}
+
+// screen cell -> grid cell (the inverse of the drawing mapping below)
+fn screen_to_cell(s: AppState, lay: Layout, mx: u64, my: u64) -> Cell {
+    let wx: i64 = (lay.canvas_w / 2).to_i64()
+    let hy: i64 = (lay.canvas_h / 2).to_i64()
+    let z: i64 = s.zoom.to_i64()
+    Cell {
+        x: tdiv(mx.to_i64() - wx, z) + s.cx,
+        y: tdiv((my.to_i64() - 1) - hy, z) + s.cy,
+    }
+}
+
+// panel click -> pattern index
+fn panel_pick(s: AppState, lay: Layout, mx: u64, my: u64) -> Option<u64> {
+    if mx < lay.canvas_w + 1 {
+        return .None
+    }
+    if my < 1 || my >= 1 + lay.canvas_h {
+        return .None
+    }
+    let rel: u64 = my - 1
+    if rel == 0 {
+        return .None // the header row
+    }
+    let idx: u64 = panel_start(s, lay) + (rel - 1)
+    if idx < s.patterns.len() {
+        return .Some(idx)
+    }
+    .None
+}
+
+// ---- drawing ----
+
+// The canvas as text rows: axes first, then living cells, then the cursor —
+// the same paint order as the tkinter canvas (axes under the cells).
+fn canvas_rows(s: AppState, lay: Layout) -> Vec<str> {
+    let wx: i64 = (lay.canvas_w / 2).to_i64()
+    let hy: i64 = (lay.canvas_h / 2).to_i64()
+    let z: i64 = s.zoom.to_i64()
+    let rows: Vec<str> = Vec.new<str>()
+    let py: u64 = 0
+    while py < lay.canvas_h {
+        let row: str = ""
+        let px: u64 = 0
+        while px < lay.canvas_w {
+            let cell_x: i64 = tdiv(px.to_i64() - wx, z) + s.cx
+            let cell_y: i64 = tdiv(py.to_i64() - hy, z) + s.cy
+            let ch: str = EMPTY_CH
+            if cell_x == 0 {
+                ch = AXIS_V_CH
+            }
+            if cell_y == 0 {
+                ch = AXIS_H_CH
+            }
+            if s.grid.cells.contains(Cell { x: cell_x, y: cell_y }) {
+                ch = CELL_CH
+            }
+            if cell_x == s.cursor.x && cell_y == s.cursor.y {
+                ch = CURSOR_CH
+            }
+            row.push(ch)
+            px += 1
+        }
+        rows.push(row)
+        py += 1
+    }
+    rows
+}
+
+fn top_bar(s: AppState) -> str {
+    let t: str = "Ticks: "
+    std.text.push_u64(mut t, s.tick_counter)
+    t.push("   Population: ")
+    std.text.push_i64(mut t, s.grid.get_cell_count())
+    t.push("   Seed: ")
+    std.text.push_u64(mut t, s.seed_count)
+    t.push(" x ")
+    std.text.push_i64(mut t, s.seed_radius)
+    t.push("   AutoStop: ")
+    t.push(if s.auto_stop { "on" } else { "off" })
+    t.push("   ")
+    t.push(if s.running { "running" } else { "stopped" })
+    if s.status.len() > 0 {
+        t.push("   ")
+        t.push(s.status)
+    }
+    t
+}
+
+fn panel_rows(s: AppState, lay: Layout) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push("Patterns")
+    let start: u64 = panel_start(s, lay)
+    let visible: u64 = if lay.canvas_h > 1 { lay.canvas_h - 1 } else { 1 }
+    let n: u64 = s.patterns.len()
+    let i: u64 = start
+    let shown: u64 = 0
+    while i < n && shown < visible {
+        let marker: str = if i == s.selected { "> " } else { "  " }
+        let line: str = ""
+        line.push(marker)
+        line.push(s.patterns[i].name)
+        out.push(line)
+        i += 1
+        shown += 1
+    }
+    out
+}
+
+pub fn draw(s: AppState, mut v: tui.View<Msg>) {
+    if s.importing {
+        draw_import(s, mut v)
+        return
+    }
+    let lay = layout(s)
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.text(top_bar(s), tui.TextOptions { dim: true, ..tui.TextOptions {} })
+        v.row(tui.Box { height: .Fill }) { mut v =>
+            v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+                let rows = canvas_rows(s, lay)
+                let i: u64 = 0
+                while i < rows.len() {
+                    v.text(rows[i])
+                    i += 1
+                }
+            }
+            v.text(SEP_CH, tui.TextOptions { dim: true, ..tui.TextOptions {} })
+            v.col(tui.Box { height: .Fill }) { mut v =>
+                let rows = panel_rows(s, lay)
+                let i: u64 = 0
+                while i < rows.len() {
+                    let bold: bool = i == 0 || rows[i].starts_with("> ")
+                    v.text(rows[i], tui.TextOptions { bold, ..tui.TextOptions {} })
+                    i += 1
+                }
+            }
+        }
+        v.text(HINT_NAV, tui.TextOptions { dim: true, ..tui.TextOptions {} })
+    }
+}
+
+fn draw_import(s: AppState, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: tui.Insets { top: 1, right: 2, bottom: 0, left: 2 } }) { mut v =>
+        v.text("Import pattern from text", tui.TextOptions { bold: true, ..tui.TextOptions {} })
+        v.text("")
+        let name_mark: str = if s.import_on_name { "> " } else { "  " }
+        let name_line: str = ""
+        name_line.push(name_mark)
+        name_line.push("name: ")
+        name_line.push(s.import_name)
+        v.text(name_line)
+        for line in s.import_lines {
+            let l: str = ""
+            l.push("    ")
+            l.push(line)
+            v.text(l)
+        }
+        let cur_mark: str = if s.import_on_name { "    " } else { "> " }
+        let cur_line: str = ""
+        cur_line.push(cur_mark)
+        cur_line.push(s.import_cur)
+        cur_line.push(CARET_CH)
+        v.text(cur_line)
+        v.text("")
+        v.text(HINT_IMPORT, tui.TextOptions { dim: true, ..tui.TextOptions {} })
+    }
+}
+
+// ---- game loop ----
+
+// grid.py: next() — one generation plus the counters and the auto-stop check.
+fn step_tick(mut s: AppState) {
+    s.grid.step()
+    s.tick_counter += 1
+    if s.auto_stop && s.grid.is_stable() {
+        s.running = false
+        s.status = "stable - auto stopped"
+    }
+}
+
+fn handle_msg(msg: Msg, mut s: AppState) -> tui.Action {
+    match msg {
+        Msg.Tick => {
+            if !s.running {
+                return tui.Action.None
+            }
+            step_tick(mut s)
+            tui.Action.Redraw
+        },
+    }
+}
+
+// ---- actions (the bottom buttons of the tkinter app) ----
+
+fn play_stop(mut s: AppState) {
+    s.running = !s.running
+    if s.running {
+        // the Python app ticks immediately on Start
+        step_tick(mut s)
+    }
+    s.status = if s.running { "running" } else { "stopped" }
+}
+
+fn seed_at_center(mut s: AppState) {
+    let offset: Offset = Offset { dx: s.cx, dy: s.cy }
+    s.grid.seed(mut s.rng, offset, s.seed_count, s.seed_radius)
+    s.status = "seeded"
+}
+
+fn put_selected(mut s: AppState) {
+    if s.selected < s.patterns.len() {
+        let p: Pattern = s.patterns[s.selected]
+        let offset: Offset = Offset { dx: s.cx, dy: s.cy }
+        s.grid.put(offset, p.cells)
+        let msg: str = "placed "
+        msg.push(p.name)
+        s.status = msg
+    }
+}
+
+fn reset_grid(mut s: AppState) {
+    s.running = false
+    s.grid.reset()
+    // grid.py: reset also recenters the view (canvas.reset)
+    s.cx = 0
+    s.cy = 0
+    s.tick_counter = 0
+    s.status = "reset"
+}
+
+fn center_view(mut s: AppState) {
+    s.cx = 0
+    s.cy = 0
+    s.status = "centered"
+}
+
+fn zoom_by(mut s: AppState, dir: i64) {
+    // grid.py: IN doubles, OUT halves; the TUI floor is one char per cell
+    if dir > 0 {
+        if s.zoom < ZOOM_MAX {
+            s.zoom *= 2
+        }
+    } else {
+        if s.zoom > ZOOM_MIN {
+            s.zoom /= 2
+        }
+    }
+}
+
+fn cycle_pattern(mut s: AppState, dir: i64) {
+    let n: u64 = s.patterns.len()
+    if n == 0 {
+        return
+    }
+    let raw: i64 = s.selected.to_i64() + dir
+    if raw < 0 {
+        s.selected = n - 1
+    } else if raw.to_u64() >= n {
+        s.selected = 0
+    } else {
+        s.selected = raw.to_u64()
+    }
+}
+
+fn move_cursor(mut s: AppState, dx: i64, dy: i64) {
+    s.cursor.x += dx
+    s.cursor.y += dy
+}
+
+fn seed_count_step(mut s: AppState, dir: i64) {
+    let raw: i64 = s.seed_count.to_i64() + dir
+    if raw < 0 {
+        s.seed_count = 0
+    } else if raw > SEED_COUNT_CAP {
+        s.seed_count = SEED_COUNT_CAP.to_u64()
+    } else {
+        s.seed_count = raw.to_u64()
+    }
+}
+
+fn seed_radius_step(mut s: AppState, dir: i64) {
+    let raw: i64 = s.seed_radius + dir
+    if raw < 0 {
+        s.seed_radius = 0
+    } else if raw > SEED_RADIUS_CAP {
+        s.seed_radius = SEED_RADIUS_CAP
+    } else {
+        s.seed_radius = raw
+    }
+}
+
+// ---- persistence ----
+
+fn save_patterns(mut s: AppState) needs { std.sys.Fs } {
+    let text: str = patterns_save(s.patterns)
+    let written: Result<(), std.sys.IoError> = try std.sys.write_text(s.patterns_path, text)
+    let msg: str = "saved "
+    std.text.push_u64(mut msg, s.patterns.len())
+    msg.push(" patterns")
+    if written is .Err(_) {
+        msg = "save failed"
+    }
+    s.status = msg
+}
+
+fn load_patterns(mut s: AppState) needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(s.patterns_path) ?? ""
+    let pats: Vec<Pattern> = patterns_load(text) ?? Vec.new<Pattern>()
+    if pats.len() > 0 {
+        s.patterns = pats
+        s.selected = 0
+        let msg: str = "loaded "
+        std.text.push_u64(mut msg, s.patterns.len())
+        msg.push(" patterns")
+        s.status = msg
+    } else {
+        s.status = "load failed or empty"
+    }
+}
+
+// The Python app prints the cell list to stdout; inside the alt-screen TUI raw
+// stdout writes would be lost, so the list goes to cells.txt instead.
+fn print_cells(mut s: AppState) needs { std.sys.Fs } {
+    let out: str = "["
+    let first: bool = true
+    for c in s.grid.cells.items_view() {
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push(c.repr())
+    }
+    out.push("]")
+    let written: Result<(), std.sys.IoError> = try std.sys.write_text("./cells.txt", out)
+    let msg: str = "printed "
+    std.text.push_i64(mut msg, s.grid.get_cell_count())
+    msg.push(" cells to cells.txt")
+    if written is .Err(_) {
+        msg = "print failed"
+    }
+    s.status = msg
+}
+
+// ---- import dialog (a full-screen page instead of the modal dialog) ----
+
+fn start_import(mut s: AppState) {
+    s.importing = true
+    s.import_name = ""
+    s.import_lines = Vec.new<str>()
+    s.import_cur = ""
+    s.import_on_name = true
+}
+
+fn cancel_import(mut s: AppState) {
+    s.importing = false
+    s.import_name = ""
+    s.import_lines = Vec.new<str>()
+    s.import_cur = ""
+    s.import_on_name = true
+    s.status = "import cancelled"
+}
+
+fn str_erase_last(s: str) -> str {
+    if s.len() == 0 {
+        return s.clone()
+    }
+    let start: u64 = char_start_before(s, s.len())
+    s[0..start].clone()
+}
+
+fn is_cont_byte(b: u8) -> bool {
+    (b & 192) == 128
+}
+
+fn char_start_before(s: str, at: u64) -> u64 {
+    if at == 0 {
+        return 0
+    }
+    let start: u64 = at - 1
+    while start > 0 && is_cont_byte(s.byte(start)) {
+        start -= 1
+    }
+    start
+}
+
+// confirm: parse the typed lines ('O' = live cell), add or replace the pattern
+// and place it at the view center — the Python import_from_text does the same.
+fn confirm_import(mut s: AppState) {
+    s.importing = false
+    let name: str = s.import_name.clone()
+    let lines: Vec<str> = Vec.new<str>()
+    for l in s.import_lines {
+        lines.push(l.clone())
+    }
+    if s.import_cur.len() > 0 {
+        lines.push(s.import_cur.clone())
+    }
+    let cells: Vec<Cell> = Vec.new<Cell>()
+    let y: u64 = 0
+    for line in lines {
+        let x: u64 = 0
+        for ch in line.chars() {
+            let cp: u32 = ch
+            if cp == 79 { // 'O'
+                cells.push(Cell { x: x.to_i64(), y: y.to_i64() })
+            }
+            x += 1
+        }
+        y += 1
+    }
+    // reset the form
+    s.import_name = ""
+    s.import_lines = Vec.new<str>()
+    s.import_cur = ""
+    s.import_on_name = true
+    if name.len() == 0 || cells.len() == 0 {
+        s.status = "import needs a name and O cells"
+        return
+    }
+    let pattern: Pattern = Pattern { name, cells }
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.patterns.len() {
+        if s.patterns[i].name == pattern.name {
+            at = .Some(i)
+        }
+        i += 1
+    }
+    if at is .Some(idx) {
+        s.patterns[idx] = pattern.clone()
+        s.status = "pattern replaced"
+    } else {
+        s.patterns.push(pattern.clone())
+        s.selected = s.patterns.len() - 1
+        s.status = "pattern imported"
+    }
+    // place it at the view center, like the original
+    s.grid.put(Offset { dx: s.cx, dy: s.cy }, pattern.cells)
+}
+
+fn import_key(code: u32, mods: u8, mut s: AppState) -> tui.Action {
+    let m: u8 = mods & tui.engine.KEY_MOD_MASK
+    let ctrl = (m & terminal.MOD_CTRL) != 0
+    let alt = (m & terminal.MOD_ALT) != 0
+    let os_mod = (m & (terminal.MOD_SUPER | terminal.MOD_META)) != 0
+    if ctrl && !alt && !os_mod && code == KSAVE {
+        confirm_import(mut s)
+        return tui.Action.Redraw
+    }
+    if ctrl || alt || os_mod {
+        return tui.Action.None
+    }
+    if code == terminal.KEY_ESCAPE {
+        cancel_import(mut s)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_TAB {
+        s.import_on_name = !s.import_on_name
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_ENTER {
+        if s.import_on_name {
+            s.import_on_name = false
+        } else {
+            let line: str = s.import_cur.clone()
+            s.import_lines.push(line)
+            s.import_cur = ""
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if s.import_on_name {
+            s.import_name = str_erase_last(s.import_name)
+        } else if s.import_cur.len() > 0 {
+            s.import_cur = str_erase_last(s.import_cur)
+        } else if s.import_lines.len() > 0 {
+            let _dropped: str = s.import_lines.pop() ?? ""
+        }
+        return tui.Action.Redraw
+    }
+    // printable characters type into the focused field
+    if code >= 32 && code != 127 && code < 57344 {
+        if s.import_on_name {
+            s.import_name.push(char_str(code))
+        } else {
+            s.import_cur.push(char_str(code))
+        }
+        return tui.Action.Redraw
+    }
+    tui.Action.None
+}
+
+// ---- input ----
+
+pub fn handle_key(code: u32, mods: u8, mut s: AppState) -> tui.Action needs { std.sys.Fs } {
+    let m: u8 = mods & tui.engine.KEY_MOD_MASK
+    let ctrl = (m & terminal.MOD_CTRL) != 0
+    let shift = (m & terminal.MOD_SHIFT) != 0
+    let alt = (m & terminal.MOD_ALT) != 0
+    let os_mod = (m & (terminal.MOD_SUPER | terminal.MOD_META)) != 0
+
+    if s.importing {
+        return import_key(code, mods, mut s)
+    }
+
+    if ctrl && !shift && !alt && !os_mod {
+        match code {
+            KC => return tui.Action.None, // ctrl+c exits cleanly through Host.close
+            KSAVE => {
+                save_patterns(mut s)
+                return tui.Action.Redraw
+            },
+            KLOAD => {
+                load_patterns(mut s)
+                return tui.Action.Redraw
+            },
+            KAUTO => {
+                s.auto_stop = !s.auto_stop
+                s.status = if s.auto_stop { "auto stop on" } else { "auto stop off" }
+                return tui.Action.Redraw
+            },
+            _ => (),
+        }
+        return tui.Action.None
+    }
+
+    if alt || os_mod {
+        return tui.Action.None
+    }
+
+    // special keys (KEY_* constants are not literal patterns — compare with ==)
+    if code == terminal.KEY_ENTER {
+        // the Python app refuses edits while running
+        if !s.running {
+            s.grid.toggle_cell(s.cursor)
+        }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_UP {
+        move_cursor(mut s, 0, -1)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_DOWN {
+        move_cursor(mut s, 0, 1)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_LEFT {
+        move_cursor(mut s, -1, 0)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_RIGHT {
+        move_cursor(mut s, 1, 0)
+        return tui.Action.Redraw
+    }
+
+    match code {
+        'c' => {
+            center_view(mut s)
+            tui.Action.Redraw
+        },
+        'q' => tui.Action.Quit,
+        ' ' => {
+            play_stop(mut s)
+            tui.Action.Redraw
+        },
+        'n' => {
+            step_tick(mut s)
+            tui.Action.Redraw
+        },
+        's' => {
+            seed_at_center(mut s)
+            tui.Action.Redraw
+        },
+        'p' => {
+            put_selected(mut s)
+            tui.Action.Redraw
+        },
+        'P' => {
+            print_cells(mut s)
+            tui.Action.Redraw
+        },
+        'r' => {
+            reset_grid(mut s)
+            tui.Action.Redraw
+        },
+        'i' => {
+            start_import(mut s)
+            tui.Action.Redraw
+        },
+        'h' => {
+            move_cursor(mut s, -1, 0)
+            tui.Action.Redraw
+        },
+        'j' => {
+            move_cursor(mut s, 0, 1)
+            tui.Action.Redraw
+        },
+        'k' => {
+            move_cursor(mut s, 0, -1)
+            tui.Action.Redraw
+        },
+        'l' => {
+            move_cursor(mut s, 1, 0)
+            tui.Action.Redraw
+        },
+        '+' | '=' => {
+            zoom_by(mut s, 1)
+            tui.Action.Redraw
+        },
+        '-' => {
+            zoom_by(mut s, -1)
+            tui.Action.Redraw
+        },
+        '[' => {
+            cycle_pattern(mut s, -1)
+            tui.Action.Redraw
+        },
+        ']' => {
+            cycle_pattern(mut s, 1)
+            tui.Action.Redraw
+        },
+        ',' => {
+            seed_count_step(mut s, -1)
+            tui.Action.Redraw
+        },
+        '.' => {
+            seed_count_step(mut s, 1)
+            tui.Action.Redraw
+        },
+        '<' => {
+            seed_radius_step(mut s, -1)
+            tui.Action.Redraw
+        },
+        '>' => {
+            seed_radius_step(mut s, 1)
+            tui.Action.Redraw
+        },
+        _ => tui.Action.None,
+    }
+}
+
+fn handle_mouse(kind: u8, button: u8, col: u32, row: u32, mut s: AppState) -> tui.Action {
+    let lay = layout(s)
+    let mx: u64 = col.to_u64()
+    let my: u64 = row.to_u64()
+
+    // the wheel zooms anywhere (the tkinter app has +/- buttons)
+    if kind == terminal.MOUSE_SCROLL_UP {
+        zoom_by(mut s, 1)
+        return tui.Action.Redraw
+    }
+    if kind == terminal.MOUSE_SCROLL_DOWN {
+        zoom_by(mut s, -1)
+        return tui.Action.Redraw
+    }
+    if button != 0 {
+        return tui.Action.None
+    }
+
+    if kind == terminal.MOUSE_PRESS {
+        if in_canvas(lay, mx, my) {
+            s.mb1 = true
+            s.mouse_moved = false
+            s.last_mx = mx
+            s.last_my = my
+            // the keyboard cursor follows the mouse
+            s.cursor = screen_to_cell(s, lay, mx, my)
+            return tui.Action.Redraw
+        }
+        if !s.importing {
+            let pick = panel_pick(s, lay, mx, my)
+            if pick is .Some(idx) {
+                s.selected = idx
+                return tui.Action.Redraw
+            }
+        }
+        return tui.Action.None
+    }
+
+    if kind == terminal.MOUSE_DRAG && s.mb1 {
+        s.mouse_moved = true
+        let z: i64 = s.zoom.to_i64()
+        // grid.py: move_grid — cx += int(dx / zoom), drag right moves the view left
+        s.cx += tdiv(s.last_mx.to_i64() - mx.to_i64(), z)
+        s.cy += tdiv(s.last_my.to_i64() - my.to_i64(), z)
+        s.last_mx = mx
+        s.last_my = my
+        return tui.Action.Redraw
+    }
+
+    if kind == terminal.MOUSE_RELEASE && s.mb1 {
+        s.mb1 = false
+        // grid.py: a click (no movement) toggles the cell, and only while stopped
+        if !s.mouse_moved && s.last_mx == mx && s.last_my == my && !s.running && in_canvas(lay, mx, my) {
+            let cell: Cell = screen_to_cell(s, lay, mx, my)
+            s.grid.toggle_cell(cell)
+            s.cursor = cell
+        }
+        return tui.Action.Redraw
+    }
+
+    tui.Action.None
+}
+
+pub fn handle_event(ev: terminal.Event, rx: [u8], mut s: AppState) -> tui.Action needs { std.sys.Fs } {
+    match ev {
+        terminal.Event.Resize { cols, rows, width: _, height: _, inband: _ } => {
+            s.view_cols = cols.to_u64()
+            s.view_rows = rows.to_u64()
+            tui.Action.Redraw
+        },
+        terminal.Event.Key { code, mods, kind, key: _, us_key: _ } => {
+            if kind == terminal.KEY_RELEASE {
+                return tui.Action.None
+            }
+            handle_key(code, mods, mut s)
+        },
+        terminal.Event.Mouse { kind, button, col, row, mods, sub_x: _, sub_y: _ } => {
+            handle_mouse(kind, button, col, row, mut s)
+        },
+        terminal.Event.Paste { span } => {
+            // bracketed paste: append the text to the focused import field
+            if s.importing && !s.import_on_name {
+                let off: u64 = span.off.to_u64()
+                let end: u64 = (span.off + span.len).to_u64()
+                let bytes: [u8] = rx[off..end]
+                let text: str = std.text.from_utf8_slice(bytes) ?? ""
+                let lines: Vec<str> = text.split("\n")
+                let first: bool = true
+                for l in lines {
+                    if first {
+                        s.import_cur.push(l)
+                        first = false
+                    } else {
+                        s.import_lines.push(l.clone())
+                    }
+                }
+                return tui.Action.Redraw
+            }
+            tui.Action.None
+        },
+        _ => tui.Action.None,
+    }
+}
+
+// ---- entry ----
+
+pub fn initial_state(patterns: Vec<Pattern>, patterns_path: str, rows: u64, cols: u64) -> AppState needs { std.sys.Clock } {
+    AppState {
+        grid: Grid.new(),
+        patterns: patterns.clone(),
+        patterns_path: patterns_path.clone(),
+        selected: 0,
+        running: false,
+        auto_stop: true,
+        tick_counter: 0,
+        cursor: Cell { x: 0, y: 0 },
+        cx: 0,
+        cy: 0,
+        zoom: 1,
+        view_rows: rows,
+        view_cols: cols,
+        seed_count: SEED_COUNT_DEFAULT,
+        seed_radius: SEED_RADIUS_DEFAULT,
+        status: "",
+        importing: false,
+        import_name: "",
+        import_lines: Vec.new<str>(),
+        import_cur: "",
+        import_on_name: true,
+        mb1: false,
+        mouse_moved: false,
+        last_mx: 0,
+        last_my: 0,
+        rng: std.rand.seeded(std.time.wall_ns().to_u64()),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        let patterns_path: str = if args.len() > 0 { args[0] } else { "./patterns.json" }
+        // a missing or broken file simply boots an empty library
+        let text: str = std.sys.Fs.read_text(patterns_path) ?? ""
+        let patterns: Vec<Pattern> = patterns_load(text) ?? Vec.new<Pattern>()
+        let ws = std.os.term_winsize(0) ?? std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 }
+        let state = initial_state(patterns, patterns_path, ws.rows.to_u64(), ws.cols.to_u64())
+
+        let config = tui.RunConfig { title: "game of life", tick_ms: TICK_MS.to_u64() }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(64)
+        defer std.sync.Channel.release(inbox)
+        let sink: std.sync.Sink<Msg> = inbox.sink()
+
+        let st = state
+        let rc_out: i32 = 0
+        // the ticker task posts Msg.Tick until the app is done; Atomic<bool> is
+        // documented to borrow across scoped forks
+        let alive: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+        scope {
+            let ticker = fork {
+                loop {
+                    // sleep wakes with Cancelled when the scope is cancelled;
+                    // ?? defaults that expected failure, the flag check ends the loop
+                    let _ = std.tasks.sleep(std.time.millis(TICK_MS)) ?? ()
+                    if !alive.load(std.sync.Ordering.Relaxed) {
+                        break
+                    }
+                    let sent = sink.try_send(Msg.Tick)
+                    if sent is .Err(_) {
+                        break
+                    }
+                }
+            }
+            rc_out = tui.run(
+                mut rt, mut st, config, wake, inbox,
+                { mut s, mut v => draw(s, mut v) },
+                { mut s, move msg => handle_msg(msg, mut s) },
+                { mut s, ev, rx => handle_event(ev, rx, mut s) },
+            )
+            alive.store(false, std.sync.Ordering.Relaxed)
+            let _ = std.tasks.Task.join(move ticker)
+        }
+        std.sync.Sink.release(move sink)
+        if rc_out == 0 {
+            0
+        } else {
+            1
+        }
+    }
+}

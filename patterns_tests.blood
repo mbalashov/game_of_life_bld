@@ -1,0 +1,57 @@
+namespace game_of_life
+
+// Pattern library tests: the Python patterns.json format must round-trip.
+
+test "patterns load the python format" {
+    let text: str = "[{\"name\": \"GLIDER\", \"coordinates\": [[-1, -1], [0, -1]]}, {\"name\": \"BARE\"}]"
+    let pats: Vec<Pattern> = patterns_load(text) ?? Vec.new<Pattern>()
+    assert pats.len() == 2
+    assert pats[0].name == "GLIDER"
+    assert pats[0].cells.len() == 2
+    assert pats[0].cells[0] == Cell { x: -1, y: -1 }
+    assert pats[0].cells[1] == Cell { x: 0, y: -1 }
+    assert pats[1].name == "BARE"
+    assert pats[1].cells.len() == 0
+}
+
+test "patterns save round-trips" {
+    let pats: Vec<Pattern> = Vec.new<Pattern>()
+    let cells: Vec<Cell> = Vec.new<Cell>()
+    cells.push(Cell { x: -1, y: -1 })
+    cells.push(Cell { x: 0, y: -3 })
+    pats.push(Pattern { name: "GLIDER", cells })
+    pats.push(Pattern { name: "EMPTY", cells: Vec.new<Cell>() })
+    let text: str = patterns_save(pats)
+    let again: Vec<Pattern> = patterns_load(text) ?? Vec.new<Pattern>()
+    assert again.len() == 2
+    assert again[0].name == "GLIDER"
+    assert again[0].cells.len() == 2
+    assert again[0].cells[0] == Cell { x: -1, y: -1 }
+    assert again[0].cells[1] == Cell { x: 0, y: -3 }
+    assert again[1].name == "EMPTY"
+    assert again[1].cells.len() == 0
+}
+
+test "the repository patterns.json loads" {
+    // the very file the Python app ships
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("./patterns.json") ?? ""
+        let pats: Vec<Pattern> = patterns_load(text) ?? Vec.new<Pattern>()
+        assert pats.len() > 0
+        let gliders: u64 = 0
+        for p in pats {
+            if p.name == "GLIDER" {
+                gliders += 1
+                assert p.cells.len() == 5
+            }
+        }
+        assert gliders == 1
+    }
+}
+
+test "garbage degrades to an empty library" {
+    let bad: Vec<Pattern> = patterns_load("not json at all") ?? Vec.new<Pattern>()
+    assert bad.len() == 0
+    let wrong_shape: Vec<Pattern> = patterns_load("{\"a\": 1}") ?? Vec.new<Pattern>()
+    assert wrong_shape.len() == 0
+}

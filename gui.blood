@@ -1,0 +1,679 @@
+namespace game_of_life.gui
+
+// GUI Game of Life: the native-window port of the tkinter app, built on `pkg/ui`.
+// The model lives in grid.blood, the pattern library in patterns.blood — the same
+// code the TUI version (app.blood) uses.
+//
+// The window mirrors the tkinter layout: a toolbar of the bottom buttons, a stats
+// line, the board on the left and the pattern library on the right. The board is
+// one container painted with flat rectangles (paint_rect): the axes through the
+// origin, then the living cells. Pointer input arrives through on_input (click
+// toggles a cell, drag pans, wheel zooms); the toolbar and the pattern rows are
+// ordinary buttons. The game loop is a self-re-arming `cmds.after` timer, so no
+// background task is needed.
+//
+// Everything runs headlessly in the tests: draw and on are driven through
+// ui.Scene + ui.FakeShell, the same approach as pkg/ui's own tests.
+
+// ---- constants ----
+
+const GUI_TICK_MS: i64 = 100
+
+const GUI_WIN_W: f32 = 900.0
+const GUI_WIN_H: f32 = 620.0
+const GUI_PAD: f32 = 12.0
+const GUI_GAP: f32 = 8.0
+const GUI_BOARD_W: f32 = 640.0
+const GUI_BOARD_H: f32 = 480.0
+const GUI_PANEL_W: f32 = 224.0
+
+// cell edge in points at each zoom level (zoom 1, 2, 4, 8 like the TUI)
+const GUI_CELL_PT: f32 = 12.0
+const GUI_ZOOM_MIN: u64 = 1
+const GUI_ZOOM_MAX: u64 = 8
+
+const GUI_SEED_COUNT_DEFAULT: u64 = 500
+const GUI_SEED_RADIUS_DEFAULT: i64 = 20
+const GUI_SEED_COUNT_CAP: i64 = 1000000
+const GUI_SEED_RADIUS_CAP: i64 = 1000
+
+// a drag must travel this far (pt) before it counts as a pan, not a click
+const GUI_DRAG_SLOP: f32 = 3.0
+
+const GUI_HINT: str = "space start/stop  n next  s seed  p put  r reset  c center  i import  P print  [ ] pattern  , . seed count  < > radius  +- zoom  ctrl+t auto-stop  ctrl+s save  ctrl+o load  q quit | mouse: click toggle, drag pan, wheel zoom"
+const GUI_HINT_IMPORT: str = "O = live cell; lines separated by ; (pasted lines are split on spaces)"
+
+// ---- messages ----
+
+@derive(Eq, Show)
+pub enum GuiMsg {
+    Tick
+    ToggleRun
+    Step
+    SeedGrid
+    PutPattern
+    ResetGrid
+    CenterView
+    ZoomIn
+    ZoomOut
+    ToggleAutoStop
+    PrintCells
+    SavePatterns
+    LoadPatterns
+    OpenImport
+    CancelImport
+    ConfirmImport
+    ImportName { name: str }
+    ImportBody { body: str }
+    SelectPattern { at: u64 }
+    CyclePattern { dir: i64 }
+    SeedCountStep { dir: i64 }
+    SeedRadiusStep { dir: i64 }
+    BoardDown { x: f32, y: f32 }
+    BoardMove { x: f32, y: f32 }
+    BoardUp { x: f32, y: f32 }
+    BoardWheel { dy: f32 }
+    Escape
+    Quit
+}
+
+// ---- state ----
+
+pub struct GuiState {
+    pub grid: game_of_life.Grid,
+    pub patterns: Vec<game_of_life.Pattern>,
+    pub patterns_path: str,
+    pub selected: u64,
+    pub running: bool,
+    pub auto_stop: bool,
+    pub tick_counter: u64,
+    pub cx: i64,
+    pub cy: i64,
+    pub zoom: u64,
+    pub seed_count: u64,
+    pub seed_radius: i64,
+    pub status: str,
+    // pointer drag state (the board)
+    pub dragging: bool,
+    pub dragged: bool,
+    pub drag_x: f32,
+    pub drag_y: f32,
+    pub last_x: f32,
+    pub last_y: f32,
+    // import form
+    pub importing: bool,
+    pub import_name: str,
+    pub import_body: str,
+    pub rng: std.rand.Rng,
+}
+
+pub fn gui_initial(patterns: Vec<game_of_life.Pattern>, patterns_path: str) -> GuiState needs { std.sys.Clock } {
+    GuiState {
+        grid: game_of_life.Grid.new(),
+        patterns: patterns.clone(),
+        patterns_path: patterns_path.clone(),
+        selected: 0,
+        running: false,
+        auto_stop: true,
+        tick_counter: 0,
+        cx: 0,
+        cy: 0,
+        zoom: 1,
+        seed_count: GUI_SEED_COUNT_DEFAULT,
+        seed_radius: GUI_SEED_RADIUS_DEFAULT,
+        status: "",
+        dragging: false,
+        dragged: false,
+        drag_x: 0.0,
+        drag_y: 0.0,
+        last_x: 0.0,
+        last_y: 0.0,
+        importing: false,
+        import_name: "",
+        import_body: "",
+        rng: std.rand.seeded(std.time.wall_ns().to_u64()),
+    }
+}
+
+// ---- board geometry ----
+
+pub fn gui_cell_pt(s: GuiState) -> f32 {
+    GUI_CELL_PT * s.zoom.to_f32()
+}
+
+// board-local point -> grid cell (the inverse of the drawing mapping)
+pub fn gui_point_to_cell(s: GuiState, x: f32, y: f32) -> game_of_life.Cell {
+    let cell: f32 = gui_cell_pt(s)
+    let fx: f32 = (x - GUI_BOARD_W / 2.0) / cell + 0.5
+    let fy: f32 = (y - GUI_BOARD_H / 2.0) / cell + 0.5
+    game_of_life.Cell { x: s.cx + std.f32.floor(fx).to_i64(), y: s.cy + std.f32.floor(fy).to_i64() }
+}
+
+// ---- actions (the toolbar buttons) ----
+
+// grid.py: next() — one generation plus the counters and the auto-stop check.
+fn gui_step_tick(mut s: GuiState) {
+    s.grid.step()
+    s.tick_counter += 1
+    if s.auto_stop && s.grid.is_stable() {
+        s.running = false
+        s.status = "stable - auto stopped"
+    }
+}
+
+fn gui_play_stop(mut s: GuiState) {
+    s.running = !s.running
+    if s.running {
+        // the Python app ticks immediately on Start
+        gui_step_tick(mut s)
+    }
+    s.status = if s.running { "running" } else { "stopped" }
+}
+
+fn gui_seed_at_center(mut s: GuiState) {
+    let offset: game_of_life.Offset = game_of_life.Offset { dx: s.cx, dy: s.cy }
+    s.grid.seed(mut s.rng, offset, s.seed_count, s.seed_radius)
+    s.status = "seeded"
+}
+
+fn gui_put_selected(mut s: GuiState) {
+    if s.selected < s.patterns.len() {
+        let p: game_of_life.Pattern = s.patterns[s.selected]
+        let offset: game_of_life.Offset = game_of_life.Offset { dx: s.cx, dy: s.cy }
+        s.grid.put(offset, p.cells)
+        let msg: str = "placed "
+        msg.push(p.name)
+        s.status = msg
+    }
+}
+
+fn gui_reset_grid(mut s: GuiState) {
+    s.running = false
+    s.grid.reset()
+    // grid.py: reset also recenters the view (canvas.reset)
+    s.cx = 0
+    s.cy = 0
+    s.tick_counter = 0
+    s.status = "reset"
+}
+
+fn gui_center_view(mut s: GuiState) {
+    s.cx = 0
+    s.cy = 0
+    s.status = "centered"
+}
+
+fn gui_zoom_by(mut s: GuiState, dir: i64) {
+    // grid.py: IN doubles, OUT halves; the floor is one small square per cell
+    if dir > 0 {
+        if s.zoom < GUI_ZOOM_MAX {
+            s.zoom *= 2
+        }
+    } else {
+        if s.zoom > GUI_ZOOM_MIN {
+            s.zoom /= 2
+        }
+    }
+}
+
+fn gui_cycle_pattern(mut s: GuiState, dir: i64) {
+    let n: u64 = s.patterns.len()
+    if n == 0 {
+        return
+    }
+    let raw: i64 = s.selected.to_i64() + dir
+    if raw < 0 {
+        s.selected = n - 1
+    } else if raw.to_u64() >= n {
+        s.selected = 0
+    } else {
+        s.selected = raw.to_u64()
+    }
+}
+
+fn gui_seed_count_step(mut s: GuiState, dir: i64) {
+    let raw: i64 = s.seed_count.to_i64() + dir
+    if raw < 0 {
+        s.seed_count = 0
+    } else if raw > GUI_SEED_COUNT_CAP {
+        s.seed_count = GUI_SEED_COUNT_CAP.to_u64()
+    } else {
+        s.seed_count = raw.to_u64()
+    }
+}
+
+fn gui_seed_radius_step(mut s: GuiState, dir: i64) {
+    let raw: i64 = s.seed_radius + dir
+    if raw < 0 {
+        s.seed_radius = 0
+    } else if raw > GUI_SEED_RADIUS_CAP {
+        s.seed_radius = GUI_SEED_RADIUS_CAP
+    } else {
+        s.seed_radius = raw
+    }
+}
+
+// ---- persistence ----
+
+fn gui_save_patterns(mut s: GuiState) needs { std.sys.Fs } {
+    let text: str = game_of_life.patterns_save(s.patterns)
+    let written: Result<(), std.sys.IoError> = try std.sys.write_text(s.patterns_path, text)
+    let msg: str = "saved "
+    std.text.push_u64(mut msg, s.patterns.len())
+    msg.push(" patterns")
+    if written is .Err(_) {
+        msg = "save failed"
+    }
+    s.status = msg
+}
+
+fn gui_load_patterns(mut s: GuiState) needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(s.patterns_path) ?? ""
+    let pats: Vec<game_of_life.Pattern> = game_of_life.patterns_load(text) ?? Vec.new<game_of_life.Pattern>()
+    if pats.len() > 0 {
+        s.patterns = pats
+        s.selected = 0
+        let msg: str = "loaded "
+        std.text.push_u64(mut msg, s.patterns.len())
+        msg.push(" patterns")
+        s.status = msg
+    } else {
+        s.status = "load failed or empty"
+    }
+}
+
+// The Python app prints the cell list to stdout; a GUI app has no console, so the
+// list goes to cells.txt (same as the TUI version).
+fn gui_print_cells(mut s: GuiState) needs { std.sys.Fs } {
+    let out: str = "["
+    let first: bool = true
+    for c in s.grid.cells.items_view() {
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push(c.repr())
+    }
+    out.push("]")
+    let written: Result<(), std.sys.IoError> = try std.sys.write_text("./cells.txt", out)
+    let msg: str = "printed "
+    std.text.push_i64(mut msg, s.grid.get_cell_count())
+    msg.push(" cells to cells.txt")
+    if written is .Err(_) {
+        msg = "print failed"
+    }
+    s.status = msg
+}
+
+// ---- import form ----
+
+fn gui_start_import(mut s: GuiState) {
+    s.importing = true
+    s.import_name = ""
+    s.import_body = ""
+}
+
+fn gui_cancel_import(mut s: GuiState) {
+    s.importing = false
+    s.import_name = ""
+    s.import_body = ""
+    s.status = "import cancelled"
+}
+
+// split the form body into pattern lines: typed ';' separators and the spaces a
+// pasted multi-line block normalizes to both work
+pub fn gui_parse_body(body: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new<str>()
+    for part in body.split(";") {
+        for l in part.split(" ") {
+            if l.len() > 0 {
+                lines.push(l.clone())
+            }
+        }
+    }
+    lines
+}
+
+// confirm: parse the typed lines ('O' = live cell), add or replace the pattern
+// and place it at the view center — the Python import_from_text does the same.
+fn gui_confirm_import(mut s: GuiState) {
+    s.importing = false
+    let name: str = s.import_name.clone()
+    let lines = gui_parse_body(s.import_body)
+    let cells: Vec<game_of_life.Cell> = Vec.new<game_of_life.Cell>()
+    let y: u64 = 0
+    for line in lines {
+        let x: u64 = 0
+        for ch in line.chars() {
+            let cp: u32 = ch
+            if cp == 79 { // 'O'
+                cells.push(game_of_life.Cell { x: x.to_i64(), y: y.to_i64() })
+            }
+            x += 1
+        }
+        y += 1
+    }
+    // reset the form
+    s.import_name = ""
+    s.import_body = ""
+    if name.len() == 0 || cells.len() == 0 {
+        s.status = "import needs a name and O cells"
+        return
+    }
+    let pattern: game_of_life.Pattern = game_of_life.Pattern { name, cells }
+    let at: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.patterns.len() {
+        if s.patterns[i].name == pattern.name {
+            at = .Some(i)
+        }
+        i += 1
+    }
+    if at is .Some(idx) {
+        s.patterns[idx] = pattern.clone()
+        s.status = "pattern replaced"
+    } else {
+        s.patterns.push(pattern.clone())
+        s.selected = s.patterns.len() - 1
+        s.status = "pattern imported"
+    }
+    // place it at the view center, like the original
+    s.grid.put(game_of_life.Offset { dx: s.cx, dy: s.cy }, pattern.cells)
+}
+
+// ---- message handling ----
+
+pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { std.sys.Fs } {
+    match move msg {
+        GuiMsg.Tick => {
+            // the timer may land after a Stop; only the running loop re-arms it
+            if s.running {
+                gui_step_tick(mut s)
+                if s.running {
+                    cmds.after(std.time.millis(GUI_TICK_MS), GuiMsg.Tick)
+                }
+            }
+        },
+        GuiMsg.ToggleRun => {
+            gui_play_stop(mut s)
+            if s.running {
+                cmds.after(std.time.millis(GUI_TICK_MS), GuiMsg.Tick)
+            }
+        },
+        GuiMsg.Step => gui_step_tick(mut s),
+        GuiMsg.SeedGrid => gui_seed_at_center(mut s),
+        GuiMsg.PutPattern => gui_put_selected(mut s),
+        GuiMsg.ResetGrid => gui_reset_grid(mut s),
+        GuiMsg.CenterView => gui_center_view(mut s),
+        GuiMsg.ZoomIn => gui_zoom_by(mut s, 1),
+        GuiMsg.ZoomOut => gui_zoom_by(mut s, -1),
+        GuiMsg.ToggleAutoStop => {
+            s.auto_stop = !s.auto_stop
+            s.status = if s.auto_stop { "auto stop on" } else { "auto stop off" }
+        },
+        GuiMsg.PrintCells => gui_print_cells(mut s),
+        GuiMsg.SavePatterns => gui_save_patterns(mut s),
+        GuiMsg.LoadPatterns => gui_load_patterns(mut s),
+        GuiMsg.OpenImport => gui_start_import(mut s),
+        GuiMsg.CancelImport => gui_cancel_import(mut s),
+        GuiMsg.ConfirmImport => gui_confirm_import(mut s),
+        GuiMsg.ImportName { name } => s.import_name = name,
+        GuiMsg.ImportBody { body } => s.import_body = body,
+        GuiMsg.SelectPattern { at } => {
+            if at < s.patterns.len() {
+                s.selected = at
+            }
+        },
+        GuiMsg.CyclePattern { dir } => gui_cycle_pattern(mut s, dir),
+        GuiMsg.SeedCountStep { dir } => gui_seed_count_step(mut s, dir),
+        GuiMsg.SeedRadiusStep { dir } => gui_seed_radius_step(mut s, dir),
+        GuiMsg.BoardDown { x, y } => {
+            s.dragging = true
+            s.dragged = false
+            s.drag_x = x
+            s.drag_y = y
+            s.last_x = x
+            s.last_y = y
+        },
+        GuiMsg.BoardMove { x, y } => {
+            if s.dragging {
+                let travel: f32 = std.f32.abs(x - s.drag_x) + std.f32.abs(y - s.drag_y)
+                if travel > GUI_DRAG_SLOP {
+                    s.dragged = true
+                }
+                if s.dragged {
+                    // grid.py: move_grid — drag right moves the view left
+                    let cell: f32 = gui_cell_pt(s)
+                    s.cx += ((s.last_x - x) / cell).to_i64()
+                    s.cy += ((s.last_y - y) / cell).to_i64()
+                }
+                s.last_x = x
+                s.last_y = y
+            }
+        },
+        GuiMsg.BoardUp { x, y } => {
+            // grid.py: a click (no movement) toggles the cell, and only while stopped
+            if s.dragging && !s.dragged && !s.running {
+                let cell: game_of_life.Cell = gui_point_to_cell(s, x, y)
+                s.grid.toggle_cell(cell)
+            }
+            s.dragging = false
+            s.dragged = false
+        },
+        GuiMsg.BoardWheel { dy } => {
+            // wheel up (dy < 0) zooms in
+            gui_zoom_by(mut s, if dy < 0.0 { 1 } else { -1 })
+        },
+        GuiMsg.Escape => {
+            if s.importing {
+                gui_cancel_import(mut s)
+            } else {
+                cmds.quit()
+            }
+        },
+        GuiMsg.Quit => cmds.quit(),
+    }
+    cmds
+}
+
+// ---- drawing ----
+
+fn gui_stats(s: GuiState) -> str {
+    let t: str = "Ticks: "
+    std.text.push_u64(mut t, s.tick_counter)
+    t.push("   Population: ")
+    std.text.push_i64(mut t, s.grid.get_cell_count())
+    t.push("   Seed: ")
+    std.text.push_u64(mut t, s.seed_count)
+    t.push(" x ")
+    std.text.push_i64(mut t, s.seed_radius)
+    t.push("   AutoStop: ")
+    t.push(if s.auto_stop { "on" } else { "off" })
+    t.push("   ")
+    t.push(if s.running { "running" } else { "stopped" })
+    if s.status.len() > 0 {
+        t.push("   ")
+        t.push(s.status)
+    }
+    t
+}
+
+// The board: flat marks over the surface — the axes first, then the living cells,
+// the same paint order as the tkinter canvas. One transparent child keeps the
+// container non-empty so the on_input handler has a node to attach to.
+fn gui_paint_board(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let cell: f32 = gui_cell_pt(s)
+    let axis_ink: ui.Color = ui.Color.srgb(120u8, 130u8, 150u8, 0.9)
+    let cell_ink: ui.Color = ui.Color.srgb(96u8, 200u8, 255u8, 1.0)
+    let ax: f32 = GUI_BOARD_W / 2.0 - s.cx.to_f32() * cell
+    let ay: f32 = GUI_BOARD_H / 2.0 - s.cy.to_f32() * cell
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ax - 0.5, 0.0, 1.0, GUI_BOARD_H), fill: axis_ink })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, ay - 0.5, GUI_BOARD_W, 1.0), fill: axis_ink })
+    for c in s.grid.cells.items_view() {
+        let sx: f32 = GUI_BOARD_W / 2.0 + (c.x - s.cx).to_f32() * cell
+        let sy: f32 = GUI_BOARD_H / 2.0 + (c.y - s.cy).to_f32() * cell
+        if sx >= -cell && sx <= GUI_BOARD_W + cell && sy >= -cell && sy <= GUI_BOARD_H + cell {
+            let gap: f32 = if cell > 6.0 { 1.0 } else { 0.0 }
+            let rad: f32 = if cell > 16.0 { 3.0 } else { 0.0 }
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(sx - cell / 2.0 + gap, sy - cell / 2.0 + gap, cell - 2.0 * gap, cell - 2.0 * gap)
+                fill: cell_ink
+                radius: rad
+            })
+        }
+    }
+}
+
+fn gui_board(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = ui.Theme.dark()
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface)
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(t.border)
+        clip_children: true
+    })
+    v.stack("board", ui.Box { w: .Fixed { pt: GUI_BOARD_W }, h: .Fixed { pt: GUI_BOARD_H }, style: card }) { mut v =>
+        gui_paint_board(s, mut v)
+        v.spacer("hit", ui.Sizing.Fixed { pt: GUI_BOARD_W }, ui.Sizing.Fixed { pt: GUI_BOARD_H })
+    }
+    v.on_input(|move e| -> ui.Reply<GuiMsg> {
+        let x: f32 = e.x
+        let y: f32 = e.y
+        match e.kind {
+            ui.InputKind.Down { .. } => .Send(.BoardDown { x, y }),
+            ui.InputKind.Move => .Send(.BoardMove { x, y }),
+            ui.InputKind.Up { .. } => .Send(.BoardUp { x, y }),
+            ui.InputKind.Wheel { dy, .. } => .Send(.BoardWheel { dy }),
+            _ => .Pass,
+        }
+    })
+}
+
+fn gui_panel(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = ui.Theme.dark()
+    let card = v.style(ui.Style {
+        bg: .Some(t.surface)
+        radius: 10.0
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.all(8.0)
+    })
+    v.col("panel", ui.Box { w: .Fixed { pt: GUI_PANEL_W }, h: .Fill, style: card, gap: 4.0 }) { mut v =>
+        v.text("title", "Patterns", v.style(ui.Style { color: .Some(t.muted) }))
+        v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            let i: u64 = 0
+            while i < s.patterns.len() {
+                let p: game_of_life.Pattern = s.patterns[i]
+                let selected: bool = i == s.selected
+                let label: str = if selected { "> " } else { "  " }
+                label.push(p.name)
+                let row = v.style(ui.Style {
+                    radius: 6.0
+                    bg: .Some(if selected { ui.Color.over_srgb(t.surface, t.text, 0.14) } else { t.surface })
+                    hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.06))
+                })
+                v.row_ix(i, ui.Box { style: row, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+                    v.on_click(.SelectPattern { at: i })
+                    v.text("name", label, v.style(ui.Style { color: .Some(if selected { t.text } else { t.muted }) }))
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
+    if s.importing {
+        gui_draw_import(s, mut v)
+        return
+    }
+    let t = ui.Theme.dark()
+    // keyboard shortcuts (the ctrl chords are bound for both modifier bits the
+    // Linux host may map Ctrl to)
+    v.key(ui.KeyIn.Space, ui.Mods {}, .ToggleRun)
+    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods {}, .Step)
+    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods {}, .SeedGrid)
+    v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods {}, .PutPattern)
+    v.key(ui.KeyIn.Char { ch: 'P' }, ui.Mods {}, .PrintCells)
+    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods {}, .ResetGrid)
+    v.key(ui.KeyIn.Char { ch: 'c' }, ui.Mods {}, .CenterView)
+    v.key(ui.KeyIn.Char { ch: 'i' }, ui.Mods {}, .OpenImport)
+    v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods {}, .Quit)
+    v.key(ui.KeyIn.Char { ch: '+' }, ui.Mods {}, .ZoomIn)
+    v.key(ui.KeyIn.Char { ch: '=' }, ui.Mods {}, .ZoomIn)
+    v.key(ui.KeyIn.Char { ch: '-' }, ui.Mods {}, .ZoomOut)
+    v.key(ui.KeyIn.Char { ch: '[' }, ui.Mods {}, .CyclePattern { dir: -1 })
+    v.key(ui.KeyIn.Char { ch: ']' }, ui.Mods {}, .CyclePattern { dir: 1 })
+    v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods {}, .SeedCountStep { dir: -1 })
+    v.key(ui.KeyIn.Char { ch: '.' }, ui.Mods {}, .SeedCountStep { dir: 1 })
+    v.key(ui.KeyIn.Char { ch: '<' }, ui.Mods {}, .SeedRadiusStep { dir: -1 })
+    v.key(ui.KeyIn.Char { ch: '>' }, ui.Mods {}, .SeedRadiusStep { dir: 1 })
+    v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { ctrl: true }, .ToggleAutoStop)
+    v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true }, .ToggleAutoStop)
+    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { ctrl: true }, .SavePatterns)
+    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .SavePatterns)
+    v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { ctrl: true }, .LoadPatterns)
+    v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .LoadPatterns)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
+    let root = v.style(ui.Style { pad: ui.Insets.all(GUI_PAD), bg: .Some(t.bg) })
+    v.col("root", ui.Box { h: .Fill, gap: GUI_GAP, style: root }) { mut v =>
+        v.row("toolbar", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            v.button("run", if s.running { "Stop" } else { "Start" }, .ToggleRun)
+            v.button("step", "Next", .Step)
+            v.button("seed", "Seed", .SeedGrid)
+            v.button("put", "Put", .PutPattern)
+            v.button("reset", "Reset", .ResetGrid)
+            v.button("center", "Center", .CenterView)
+            v.button("zout", "-", .ZoomOut)
+            v.button("zin", "+", .ZoomIn)
+            v.button("auto", if s.auto_stop { "Auto: on" } else { "Auto: off" }, .ToggleAutoStop)
+            v.button("import", "Import", .OpenImport)
+            v.button("print", "Print", .PrintCells)
+            v.button("save", "Save", .SavePatterns)
+            v.button("load", "Load", .LoadPatterns)
+        }
+        v.text("stats", gui_stats(s), v.style(ui.Style { color: .Some(t.muted) }))
+        v.row("main", ui.Box { h: .Fill, gap: GUI_GAP }) { mut v =>
+            gui_board(s, mut v)
+            gui_panel(s, mut v)
+        }
+        v.text("hint", GUI_HINT, v.style(ui.Style { color: .Some(t.muted) }))
+    }
+}
+
+fn gui_draw_import(s: GuiState, mut v: ui.View<GuiMsg>) {
+    let t = ui.Theme.dark()
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelImport)
+    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { ctrl: true }, .ConfirmImport)
+    v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .ConfirmImport)
+    let root = v.style(ui.Style { pad: ui.Insets.all(24.0), bg: .Some(t.bg) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let lines = gui_parse_body(s.import_body)
+    let preview: str = "${lines.len()} lines"
+    v.col("import", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.text("title", "Import pattern", v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }))
+        v.text("help", GUI_HINT_IMPORT, muted)
+        v.field("name", "name", s.import_name, ui.FieldSpec {}, |move txt| .ImportName { name: move txt })
+        v.field("body", "cells", s.import_body, ui.FieldSpec {}, |move txt| .ImportBody { body: move txt })
+        v.row("buttons", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            v.button("confirm", "Add and place", .ConfirmImport)
+            v.button("cancel", "Cancel", .CancelImport)
+        }
+        v.text("preview", preview, muted)
+    }
+}
+
+// ---- entry ----
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, std.os.Libc } {
+        let args: Vec<str> = std.os.args()
+        let patterns_path: str = if args.len() > 0 { args[0] } else { "./patterns.json" }
+        // a missing or broken file simply boots an empty library
+        let text: str = std.sys.Fs.read_text(patterns_path) ?? ""
+        let patterns: Vec<game_of_life.Pattern> = game_of_life.patterns_load(text) ?? Vec.new<game_of_life.Pattern>()
+        let state = gui_initial(patterns, patterns_path)
+        ui.run("Game of Life", GUI_WIN_W, GUI_WIN_H, state, gui_draw, { mut s, move msg, move cmds => gui_on(mut s, move msg, move cmds) })
+    }
+}
