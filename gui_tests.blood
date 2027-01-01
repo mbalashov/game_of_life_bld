@@ -482,19 +482,43 @@ test "the min tick delay follows the peak real TPS" {
     }
 }
 
-test "an engine-bound gap raises the peak real TPS" {
+test "the speed cap never traps below the current tps" {
     provide { std.sys.Host } {
         let s = sample()
-        // a 200 ms gap at a 100 ms tick: the engine limits the speed,
-        // so ~5 TPS becomes the peak
-        s.last_tick_ns = std.time.wall_ns() - 200_000_000
-        gui_measure_tick(mut s)
+        // a poisoned peak of 8 TPS must not lock a running 40 TPS in place
+        s.peak_tps_x10 = 80
+        s.tps = 40
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.PageUp, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert s.tps == 40
+        assert s.status.contains("limit")
+    }
+}
+
+test "a sustained run of engine-bound gaps raises the peak real TPS" {
+    provide { std.sys.Host } {
+        // three consecutive generations whose 200 ms step work fills their
+        // 200 ms interval: the engine limits the speed, ~5 TPS is the peak
+        let s = sample()
+        let i: u64 = 0
+        while i < 3 {
+            s.last_tick_ns = std.time.wall_ns() - 200_000_000
+            gui_measure_tick(mut s, 200_000_000)
+            i += 1
+        }
         assert s.peak_tps_x10 >= 40
         assert s.peak_tps_x10 <= 60
-        // a fast gap at the same tick is timer-bound: no peak update
+        // a single engine-bound generation is not saturation yet
         let s2 = sample()
-        s2.last_tick_ns = std.time.wall_ns() - 100_000_000
-        gui_measure_tick(mut s2)
+        s2.last_tick_ns = std.time.wall_ns() - 200_000_000
+        gui_measure_tick(mut s2, 200_000_000)
         assert s2.peak_tps_x10 == 0
+        // jitter: a long gap with light work breaks the streak
+        let s3 = sample()
+        s3.bound_streak = 5
+        s3.last_tick_ns = std.time.wall_ns() - 100_000_000
+        gui_measure_tick(mut s3, 1_000_000)
+        assert s3.bound_streak == 0
     }
 }

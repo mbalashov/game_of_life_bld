@@ -105,6 +105,7 @@ pub struct GuiState {
     pub win_count: u64,
     pub meas_tps_x10: u64,
     pub peak_tps_x10: u64,
+    pub bound_streak: u64,
     pub last_tick_ns: i64,
     pub cx: i64,
     pub cy: i64,
@@ -145,6 +146,7 @@ pub fn gui_initial(patterns: Vec<game_of_life.Pattern>, patterns_path: str) -> G
         win_count: 0,
         meas_tps_x10: 0,
         peak_tps_x10: 0,
+        bound_streak: 0,
         last_tick_ns: 0,
         cx: 0,
         cy: 0,
@@ -191,10 +193,12 @@ pub fn gui_tick_ms(s: GuiState) -> u64 {
 }
 
 // Record one generation for the real speed measurement: a one-second window
-// gives the displayed TPS; an interval longer than the requested delay plus
-// a quarter means the engine, not the timer, limits the speed, and that
-// interval becomes a candidate for the peak real TPS.
-pub fn gui_measure_tick(mut s: GuiState) needs { std.sys.Clock } {
+// gives the displayed TPS; a generation whose step work takes more than
+// three quarters of its interval, three times in a row, means the engine
+// (not the timer) limits the speed, and that rate becomes the peak real
+// TPS. Step work is CPU time inside the generation, so scheduling jitter
+// between ticks never poisons it.
+pub fn gui_measure_tick(mut s: GuiState, work_ns: i64) needs { std.sys.Clock } {
     let now: i64 = std.time.wall_ns()
     if s.win_start_ns == 0 {
         s.win_start_ns = now
@@ -209,12 +213,16 @@ pub fn gui_measure_tick(mut s: GuiState) needs { std.sys.Clock } {
     }
     if s.last_tick_ns > 0 {
         let gap: i64 = now - s.last_tick_ns
-        let nominal: i64 = gui_tick_ms(s).to_i64() * 1_000_000
-        if gap * 4 > nominal * 5 {
-            let cand: u64 = 10_000_000_000 / gap.to_u64()
-            if cand > s.peak_tps_x10 {
-                s.peak_tps_x10 = cand
+        if work_ns * 4 > gap * 3 {
+            s.bound_streak += 1
+            if s.bound_streak >= 3 {
+                let cand: u64 = if work_ns > 0 { 10_000_000_000 / work_ns.to_u64() } else { 0 }
+                if cand > s.peak_tps_x10 {
+                    s.peak_tps_x10 = cand
+                }
             }
+        } else {
+            s.bound_streak = 0
         }
     }
     s.last_tick_ns = now
@@ -518,8 +526,9 @@ pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> 
         GuiMsg.Tick => {
             // the timer may land after a Stop; only the running loop re-arms it
             if s.running {
-                gui_measure_tick(mut s)
+                let w0: i64 = std.time.wall_ns()
                 gui_step_tick(mut s)
+                gui_measure_tick(mut s, std.time.wall_ns() - w0)
                 if s.running {
                     cmds.after(std.time.millis(gui_tick_ms(s).to_i64()), GuiMsg.Tick)
                 }
@@ -541,8 +550,10 @@ pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> 
         },
         GuiMsg.SpeedUp => {
             if s.tps < GUI_TPS_MAX {
-                // never request a faster tick than the machine really achieved
-                let cap: u64 = std.num.max(1000 / gui_min_tick_ms(s), 1)
+                // never request a faster tick than the machine really achieved;
+                // the cap also never traps below the current tps, so a poisoned
+                // peak cannot lock the speed control in place
+                let cap: u64 = std.num.max(std.num.max(1000 / gui_min_tick_ms(s), 1), s.tps)
                 let target: u64 = std.num.min(std.num.max(s.tps * 2, s.tps + 1), cap)
                 if target > s.tps {
                     s.tps = std.num.min(target, GUI_TPS_MAX)
