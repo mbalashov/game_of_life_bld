@@ -17,10 +17,13 @@ namespace game_of_life.gui
 
 // ---- constants ----
 
-const GUI_TICK_MS: i64 = 100
-// generation tick bounds: 10 ms is the original Python rate (100 gen/s)
-const GUI_TICK_MIN: u64 = 10
-const GUI_TICK_MAX: u64 = 1000
+// generation speed in ticks per second; 100 TPS is the original Python rate
+const GUI_TPS_MIN: u64 = 1
+const GUI_TPS_MAX: u64 = 100
+const GUI_TPS_START: u64 = 10
+// tick delay bounds computed from the TPS bounds: delay = 1000 / TPS
+const GUI_TICK_MIN: u64 = 1000 / GUI_TPS_MAX
+const GUI_TICK_MAX: u64 = 1000 / GUI_TPS_MIN
 
 const GUI_WIN_W: f32 = 900.0
 const GUI_WIN_H: f32 = 620.0
@@ -44,7 +47,7 @@ const GUI_SEED_RADIUS_CAP: i64 = 1000
 // a drag must travel this far (pt) before it counts as a pan, not a click
 const GUI_DRAG_SLOP: f32 = 3.0
 
-const GUI_HINT: str = "space start/stop  n next  s seed  p place (LMB put, RMB rotate, esc cancel)  r reset  c center  i import  P print  [ ] pattern  , . seed count  < > radius  +- zoom  PageUp/Down speed  ctrl+t auto-stop  ctrl+s save  ctrl+o load  q quit | mouse: click toggle, drag pan, wheel zoom"
+const GUI_HINT: str = "space start/stop  n next  s seed  p place (LMB put, RMB rotate, esc cancel)  r reset  c center  i import  P print  [ ] pattern  , . seed count  < > radius  +- zoom  PageUp/Down tps  ctrl+t auto-stop  ctrl+s save  ctrl+o load  q quit | mouse: click toggle, drag pan, wheel zoom"
 const GUI_HINT_IMPORT: str = "O = live cell; lines separated by ; (pasted lines are split on spaces)"
 
 // ---- messages ----
@@ -94,7 +97,7 @@ pub struct GuiState {
     pub running: bool,
     pub auto_stop: bool,
     pub tick_counter: u64,
-    pub tick_ms: u64,
+    pub tps: u64,
     pub cx: i64,
     pub cy: i64,
     pub zoom: u64,
@@ -129,7 +132,7 @@ pub fn gui_initial(patterns: Vec<game_of_life.Pattern>, patterns_path: str) -> G
         running: false,
         auto_stop: true,
         tick_counter: 0,
-        tick_ms: GUI_TICK_MS.to_u64(),
+        tps: GUI_TPS_START,
         cx: 0,
         cy: 0,
         zoom: 8,
@@ -167,6 +170,11 @@ pub fn gui_board_h(vh: f32) -> f32 {
 
 pub fn gui_cell_pt(s: GuiState) -> f32 {
     s.zoom.to_f32()
+}
+
+// the generation delay in ms for the current TPS: delay = 1000 / TPS
+pub fn gui_tick_ms(s: GuiState) -> u64 {
+    1000 / s.tps
 }
 
 // board-local point -> grid cell (the inverse of the drawing mapping)
@@ -453,14 +461,14 @@ pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> 
             if s.running {
                 gui_step_tick(mut s)
                 if s.running {
-                    cmds.after(std.time.millis(s.tick_ms.to_i64()), GuiMsg.Tick)
+                    cmds.after(std.time.millis(gui_tick_ms(s).to_i64()), GuiMsg.Tick)
                 }
             }
         },
         GuiMsg.ToggleRun => {
             gui_play_stop(mut s)
             if s.running {
-                cmds.after(std.time.millis(s.tick_ms.to_i64()), GuiMsg.Tick)
+                cmds.after(std.time.millis(gui_tick_ms(s).to_i64()), GuiMsg.Tick)
             }
         },
         GuiMsg.Step => gui_step_tick(mut s),
@@ -472,20 +480,20 @@ pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> 
             }
         },
         GuiMsg.SpeedUp => {
-            if s.tick_ms > GUI_TICK_MIN {
-                s.tick_ms = std.num.max(s.tick_ms / 2, GUI_TICK_MIN)
+            if s.tps < GUI_TPS_MAX {
+                s.tps = std.num.min(s.tps * 2, GUI_TPS_MAX)
                 let msg: str = "speed: "
-                std.text.push_u64(mut msg, s.tick_ms)
-                msg.push(" ms per generation")
+                std.text.push_u64(mut msg, s.tps)
+                msg.push(" TPS")
                 s.status = msg
             }
         },
         GuiMsg.SpeedDown => {
-            if s.tick_ms < GUI_TICK_MAX {
-                s.tick_ms = std.num.min(s.tick_ms * 2, GUI_TICK_MAX)
+            if s.tps > GUI_TPS_MIN {
+                s.tps = std.num.max(s.tps / 2, GUI_TPS_MIN)
                 let msg: str = "speed: "
-                std.text.push_u64(mut msg, s.tick_ms)
-                msg.push(" ms per generation")
+                std.text.push_u64(mut msg, s.tps)
+                msg.push(" TPS")
                 s.status = msg
             }
         },
@@ -591,8 +599,10 @@ fn gui_stats(s: GuiState) -> str {
     std.text.push_i64(mut t, s.seed_radius)
     t.push("   AutoStop: ")
     t.push(if s.auto_stop { "on" } else { "off" })
-    t.push("   Tick: ")
-    std.text.push_u64(mut t, s.tick_ms)
+    t.push("   TPS: ")
+    std.text.push_u64(mut t, s.tps)
+    t.push("  Tick: ")
+    std.text.push_u64(mut t, gui_tick_ms(s))
     t.push(" ms")
     t.push("   ")
     t.push(if s.running { "running" } else { "stopped" })

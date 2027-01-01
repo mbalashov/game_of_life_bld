@@ -115,7 +115,7 @@ the top toolbar.
 | `r` | reset |
 | `c` | center the view |
 | `+` / `-` | zoom in/out |
-| PageUp / PageDown | generation speed (10..1000 ms per tick) |
+| PageUp / PageDown | generation speed (1..100 TPS; delay = 1000 / TPS ms) |
 | `[` / `]` | select a pattern in the list |
 | arrows / `hjkl` | move the cursor (TUI only) |
 | `enter` | toggle the cell under the cursor (TUI only) |
@@ -144,9 +144,10 @@ add/replace and place, `esc` — cancel.
   would be lost on exit.
 - The Save/Load buttons work completely (in the original tkinter version they did
   not: `save` required a path argument and there was no `load` handler).
-- The generation rate is 100 ms by default; PageUp/PageDown adjust the tick
-  between 10 ms (the original Python rate, 100 generations per second) and
-  1000 ms, and the stats line shows the current tick.
+- The generation rate is 10 TPS by default; PageUp/PageDown double/halve the
+  TPS within 1..100 (100 TPS is the original Python rate). The tick delay is
+  computed as 1000 / TPS ms (10..1000 ms); the stats line shows the current
+  TPS and tick.
 - The stability detector works on the population delta history: a pattern with a
   constant population (a glider, for example) also stops on auto-stop.
 
