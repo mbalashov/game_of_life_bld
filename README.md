@@ -145,9 +145,11 @@ add/replace and place, `esc` — cancel.
 - The Save/Load buttons work completely (in the original tkinter version they did
   not: `save` required a path argument and there was no `load` handler).
 - The generation rate is 10 TPS by default; PageUp/PageDown double/halve the
-  TPS within 1..100 (100 TPS is the original Python rate). The tick delay is
-  computed as 1000 / TPS ms (10..1000 ms); the stats line shows the current
-  TPS and tick.
+  requested TPS within 1..100 (100 TPS is the original Python rate). The stats
+  line shows the real TPS: generations per second measured over a one-second
+  window. The minimum tick delay is computed from the peak real TPS the engine
+  achieved (delay = 1000 / peak TPS), so the speed limit reflects the machine;
+  before the first measurement the floor is 10 ms.
 - The stability detector works on the population delta history: a pattern with a
   constant population (a glider, for example) also stops on auto-stop.
 

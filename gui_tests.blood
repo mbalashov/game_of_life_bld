@@ -23,7 +23,7 @@ fn sample() -> GuiState needs { std.sys.Clock } {
     gui_initial(pats, "./patterns.json")
 }
 
-fn on_gui(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { std.sys.Fs } {
+fn on_gui(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { std.sys.Fs, std.sys.Clock } {
     gui_on(mut s, move msg, move cmds)
 }
 
@@ -459,5 +459,42 @@ test "speed keys raise and lower TPS within bounds and the delay follows" {
         assert gui_tick_ms(s) == 1000
         assert s.status.contains("speed:")
         assert s.status.contains("TPS")
+    }
+}
+
+test "the min tick delay follows the peak real TPS" {
+    provide { std.sys.Host } {
+        let s = sample()
+        // before the first measurement the full range is allowed
+        assert gui_min_tick_ms(s) == 10
+        // peak 20 TPS -> min delay 50 ms -> speed cap 20 TPS
+        s.peak_tps_x10 = 200
+        assert gui_min_tick_ms(s) == 50
+        let (w, sh, text) = open_scene()
+        let _ = w.step_with(s, mut sh, text, gui_draw)
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.PageUp, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert s.tps == 20
+        assert s.status.contains("speed:")
+        // the second press hits the cap and says so
+        w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.PageUp, mods: ui.Mods {} }, gui_draw, on_gui)
+        assert s.tps == 20
+        assert s.status.contains("limit")
+    }
+}
+
+test "an engine-bound gap raises the peak real TPS" {
+    provide { std.sys.Host } {
+        let s = sample()
+        // a 200 ms gap at a 100 ms tick: the engine limits the speed,
+        // so ~5 TPS becomes the peak
+        s.last_tick_ns = std.time.wall_ns() - 200_000_000
+        gui_measure_tick(mut s)
+        assert s.peak_tps_x10 >= 40
+        assert s.peak_tps_x10 <= 60
+        // a fast gap at the same tick is timer-bound: no peak update
+        let s2 = sample()
+        s2.last_tick_ns = std.time.wall_ns() - 100_000_000
+        gui_measure_tick(mut s2)
+        assert s2.peak_tps_x10 == 0
     }
 }
