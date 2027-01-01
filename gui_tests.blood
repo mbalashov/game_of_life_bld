@@ -87,7 +87,7 @@ test "seed settings keys adjust count and radius" {
     }
 }
 
-test "zoom keys are bounded to one square per cell up to eight" {
+test "zoom keys are bounded from 4 px up to 64 px per cell" {
     provide { std.sys.Host } {
         let s = sample()
         let (w, sh, text) = open_scene()
@@ -97,7 +97,7 @@ test "zoom keys are bounded to one square per cell up to eight" {
             w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '+' }, mods: ui.Mods {} }, gui_draw, on_gui)
             i += 1
         }
-        assert s.zoom == 8
+        assert s.zoom == 16
         let j: u64 = 0
         while j < 6 {
             w.input_with(mut s, ui.Input.Key { key: ui.KeyIn.Char { ch: '-' }, mods: ui.Mods {} }, gui_draw, on_gui)
@@ -107,7 +107,7 @@ test "zoom keys are bounded to one square per cell up to eight" {
     }
 }
 
-// the board is 640x480 at zoom 1 (12 pt cells), so its center is cell (0, 0)
+// the board's center is cell (0, 0) at any window size
 test "board click toggles the cell under the pointer" {
     provide { std.sys.Host } {
         let s = sample()
@@ -155,10 +155,10 @@ test "board drag pans the view and suppresses the click" {
         let cx: f32 = board_r.x + board_r.w / 2.0
         let cy: f32 = board_r.y + board_r.h / 2.0
         w.input_with(mut s, ui.Input.Down { x: cx, y: cy }, gui_draw, on_gui)
-        // drag 40 pt left: the view moves 3 cells right (40 / 12 truncated)
+        // drag 40 pt left: the view moves 2 cells right (40 / 16 truncated)
         w.input_with(mut s, ui.Input.Move { x: cx - 40.0, y: cy }, gui_draw, on_gui)
         w.input_with(mut s, ui.Input.Up { x: cx - 40.0, y: cy }, gui_draw, on_gui)
-        assert s.cx == 3
+        assert s.cx == 2
         assert s.grid.get_cell_count() == 0
     }
 }
@@ -175,9 +175,9 @@ test "wheel over the board zooms" {
         let cx: f32 = board_r.x + board_r.w / 2.0
         let cy: f32 = board_r.y + board_r.h / 2.0
         w.input_with(mut s, ui.Input.Wheel { x: cx, y: cy, dy: -1.0 }, gui_draw, on_gui)
-        assert s.zoom == 2
+        assert s.zoom == 8
         w.input_with(mut s, ui.Input.Wheel { x: cx, y: cy, dy: 1.0 }, gui_draw, on_gui)
-        assert s.zoom == 1
+        assert s.zoom == 4
     }
 }
 
@@ -360,8 +360,9 @@ test "draw renders the toolbar, the board and the panel" {
             assert false
             return
         }
-        assert board_r.w == GUI_BOARD_W
-        assert board_r.h == GUI_BOARD_H
+        // the board fills the window next to the panels; compare with tolerance
+        assert std.f32.abs(board_r.w - gui_board_w(GUI_WIN_W)) < 0.5
+        assert std.f32.abs(board_r.h - gui_board_h(GUI_WIN_H)) < 0.5
         let .Some(panel_r) = w.rect_of(ui.key("root").child("main").child("panel")) else {
             assert false
             return

@@ -23,14 +23,16 @@ const GUI_WIN_W: f32 = 900.0
 const GUI_WIN_H: f32 = 620.0
 const GUI_PAD: f32 = 12.0
 const GUI_GAP: f32 = 8.0
-const GUI_BOARD_W: f32 = 640.0
-const GUI_BOARD_H: f32 = 480.0
+// fixed chrome heights: the board fills everything the panels leave over
+const GUI_TOOLBAR_H: f32 = 48.0
+const GUI_STATS_H: f32 = 22.0
+const GUI_HINT_H: f32 = 40.0
 const GUI_PANEL_W: f32 = 224.0
 
-// cell edge in points at each zoom level (zoom 1, 2, 4, 8 like the TUI)
-const GUI_CELL_PT: f32 = 12.0
+// cell edge: the zoom multiplier over a 4 px floor (zoom 1..16, doubling)
+const GUI_CELL_MIN: f32 = 4.0
 const GUI_ZOOM_MIN: u64 = 1
-const GUI_ZOOM_MAX: u64 = 8
+const GUI_ZOOM_MAX: u64 = 16
 
 const GUI_SEED_COUNT_DEFAULT: u64 = 500
 const GUI_SEED_RADIUS_DEFAULT: i64 = 20
@@ -71,7 +73,7 @@ pub enum GuiMsg {
     SeedRadiusStep { dir: i64 }
     BoardDown { x: f32, y: f32 }
     BoardMove { x: f32, y: f32 }
-    BoardUp { x: f32, y: f32 }
+    BoardUp { x: f32, y: f32, w: f32, h: f32 }
     BoardWheel { dy: f32 }
     Escape
     Quit
@@ -118,7 +120,7 @@ pub fn gui_initial(patterns: Vec<game_of_life.Pattern>, patterns_path: str) -> G
         tick_counter: 0,
         cx: 0,
         cy: 0,
-        zoom: 1,
+        zoom: 4,
         seed_count: GUI_SEED_COUNT_DEFAULT,
         seed_radius: GUI_SEED_RADIUS_DEFAULT,
         status: "",
@@ -137,15 +139,25 @@ pub fn gui_initial(patterns: Vec<game_of_life.Pattern>, patterns_path: str) -> G
 
 // ---- board geometry ----
 
+// board size: the window minus the fixed chrome (padding, toolbar, stats, hint,
+// gaps) and the pattern panel — the board fills everything the panels leave over
+pub fn gui_board_w(vw: f32) -> f32 {
+    vw - 2.0 * GUI_PAD - GUI_GAP - GUI_PANEL_W
+}
+
+pub fn gui_board_h(vh: f32) -> f32 {
+    vh - 2.0 * GUI_PAD - 3.0 * GUI_GAP - GUI_TOOLBAR_H - GUI_STATS_H - GUI_HINT_H
+}
+
 pub fn gui_cell_pt(s: GuiState) -> f32 {
-    GUI_CELL_PT * s.zoom.to_f32()
+    GUI_CELL_MIN * s.zoom.to_f32()
 }
 
 // board-local point -> grid cell (the inverse of the drawing mapping)
-pub fn gui_point_to_cell(s: GuiState, x: f32, y: f32) -> game_of_life.Cell {
+pub fn gui_point_to_cell(s: GuiState, x: f32, y: f32, bw: f32, bh: f32) -> game_of_life.Cell {
     let cell: f32 = gui_cell_pt(s)
-    let fx: f32 = (x - GUI_BOARD_W / 2.0) / cell + 0.5
-    let fy: f32 = (y - GUI_BOARD_H / 2.0) / cell + 0.5
+    let fx: f32 = (x - bw / 2.0) / cell + 0.5
+    let fy: f32 = (y - bh / 2.0) / cell + 0.5
     game_of_life.Cell { x: s.cx + std.f32.floor(fx).to_i64(), y: s.cy + std.f32.floor(fy).to_i64() }
 }
 
@@ -451,10 +463,10 @@ pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> 
                 s.last_y = y
             }
         },
-        GuiMsg.BoardUp { x, y } => {
+        GuiMsg.BoardUp { x, y, w, h } => {
             // grid.py: a click (no movement) toggles the cell, and only while stopped
             if s.dragging && !s.dragged && !s.running {
-                let cell: game_of_life.Cell = gui_point_to_cell(s, x, y)
+                let cell: game_of_life.Cell = gui_point_to_cell(s, x, y, w, h)
                 s.grid.toggle_cell(cell)
             }
             s.dragging = false
@@ -501,18 +513,18 @@ fn gui_stats(s: GuiState) -> str {
 // The board: flat marks over the surface — the axes first, then the living cells,
 // the same paint order as the tkinter canvas. One transparent child keeps the
 // container non-empty so the on_input handler has a node to attach to.
-fn gui_paint_board(s: GuiState, mut v: ui.View<GuiMsg>) {
+fn gui_paint_board(s: GuiState, bw: f32, bh: f32, mut v: ui.View<GuiMsg>) {
     let cell: f32 = gui_cell_pt(s)
     let axis_ink: ui.Color = ui.Color.srgb(120u8, 130u8, 150u8, 0.9)
     let cell_ink: ui.Color = ui.Color.srgb(96u8, 200u8, 255u8, 1.0)
-    let ax: f32 = GUI_BOARD_W / 2.0 - s.cx.to_f32() * cell
-    let ay: f32 = GUI_BOARD_H / 2.0 - s.cy.to_f32() * cell
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ax - 0.5, 0.0, 1.0, GUI_BOARD_H), fill: axis_ink })
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, ay - 0.5, GUI_BOARD_W, 1.0), fill: axis_ink })
+    let ax: f32 = bw / 2.0 - s.cx.to_f32() * cell
+    let ay: f32 = bh / 2.0 - s.cy.to_f32() * cell
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(ax - 0.5, 0.0, 1.0, bh), fill: axis_ink })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, ay - 0.5, bw, 1.0), fill: axis_ink })
     for c in s.grid.cells.items_view() {
-        let sx: f32 = GUI_BOARD_W / 2.0 + (c.x - s.cx).to_f32() * cell
-        let sy: f32 = GUI_BOARD_H / 2.0 + (c.y - s.cy).to_f32() * cell
-        if sx >= -cell && sx <= GUI_BOARD_W + cell && sy >= -cell && sy <= GUI_BOARD_H + cell {
+        let sx: f32 = bw / 2.0 + (c.x - s.cx).to_f32() * cell
+        let sy: f32 = bh / 2.0 + (c.y - s.cy).to_f32() * cell
+        if sx >= -cell && sx <= bw + cell && sy >= -cell && sy <= bh + cell {
             let gap: f32 = if cell > 6.0 { 1.0 } else { 0.0 }
             let rad: f32 = if cell > 16.0 { 3.0 } else { 0.0 }
             let _ = v.paint_rect(ui.PaintRect {
@@ -533,9 +545,12 @@ fn gui_board(s: GuiState, mut v: ui.View<GuiMsg>) {
         border: .Some(t.border)
         clip_children: true
     })
-    v.stack("board", ui.Box { w: .Fixed { pt: GUI_BOARD_W }, h: .Fixed { pt: GUI_BOARD_H }, style: card }) { mut v =>
-        gui_paint_board(s, mut v)
-        v.spacer("hit", ui.Sizing.Fixed { pt: GUI_BOARD_W }, ui.Sizing.Fixed { pt: GUI_BOARD_H })
+    v.stack("board", ui.Box { w: .Fill, h: .Fill, style: card }) { mut v =>
+        // viewport reads mark the frame viewport-dependent, so resizes rebuild the paints
+        let bw: f32 = gui_board_w(v.width())
+        let bh: f32 = gui_board_h(v.height())
+        gui_paint_board(s, bw, bh, mut v)
+        v.spacer("hit", ui.Sizing.Fill, ui.Sizing.Fill)
     }
     v.on_input(|move e| -> ui.Reply<GuiMsg> {
         let x: f32 = e.x
@@ -543,7 +558,7 @@ fn gui_board(s: GuiState, mut v: ui.View<GuiMsg>) {
         match e.kind {
             ui.InputKind.Down { .. } => .Send(.BoardDown { x, y }),
             ui.InputKind.Move => .Send(.BoardMove { x, y }),
-            ui.InputKind.Up { .. } => .Send(.BoardUp { x, y }),
+            ui.InputKind.Up { .. } => .Send(.BoardUp { x, y, w: e.rect.w, h: e.rect.h }),
             ui.InputKind.Wheel { dy, .. } => .Send(.BoardWheel { dy }),
             _ => .Pass,
         }
@@ -618,7 +633,7 @@ fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
     let root = v.style(ui.Style { pad: ui.Insets.all(GUI_PAD), bg: .Some(t.bg) })
     v.col("root", ui.Box { h: .Fill, gap: GUI_GAP, style: root }) { mut v =>
-        v.row("toolbar", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("toolbar", ui.Box { h: .Fixed { pt: GUI_TOOLBAR_H }, gap: 6.0, align: .Center }) { mut v =>
             v.button("run", if s.running { "Stop" } else { "Start" }, .ToggleRun)
             v.button("step", "Next", .Step)
             v.button("seed", "Seed", .SeedGrid)
@@ -633,12 +648,16 @@ fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
             v.button("save", "Save", .SavePatterns)
             v.button("load", "Load", .LoadPatterns)
         }
-        v.text("stats", gui_stats(s), v.style(ui.Style { color: .Some(t.muted) }))
+        v.row("stats", ui.Box { h: .Fixed { pt: GUI_STATS_H }, align: .Center }) { mut v =>
+            v.text("stats", gui_stats(s), v.style(ui.Style { color: .Some(t.muted) }))
+        }
         v.row("main", ui.Box { h: .Fill, gap: GUI_GAP }) { mut v =>
             gui_board(s, mut v)
             gui_panel(s, mut v)
         }
-        v.text("hint", GUI_HINT, v.style(ui.Style { color: .Some(t.muted) }))
+        v.row("hint", ui.Box { h: .Fixed { pt: GUI_HINT_H }, align: .Center }) { mut v =>
+            v.text("hint", GUI_HINT, v.style(ui.Style { color: .Some(t.muted) }))
+        }
     }
 }
 
