@@ -446,6 +446,48 @@ test "right-click rotates the preview and the commit puts it rotated" {
     }
 }
 
+test "h and v mirror the placement preview and the commit" {
+    provide { std.sys.Host } {
+        // an L-shape: mirror h flips x, mirror v flips y
+        let cells0: Vec<game_of_life.Cell> = Vec.new<game_of_life.Cell>()
+        cells0.push(game_of_life.Cell { x: 0, y: 0 })
+        cells0.push(game_of_life.Cell { x: 1, y: 0 })
+        cells0.push(game_of_life.Cell { x: 0, y: 1 })
+        let p = game_of_life.Pattern { name: "L", cells: cells0 }
+        let h = gui_transformed(p, 0, true, false)
+        assert h.contains(game_of_life.Cell { x: 0, y: 0 })
+        assert h.contains(game_of_life.Cell { x: -1, y: 0 })
+        assert h.contains(game_of_life.Cell { x: 0, y: 1 })
+        let hv = gui_transformed(p, 0, true, true)
+        assert hv.contains(game_of_life.Cell { x: 0, y: -1 })
+        assert hv.contains(game_of_life.Cell { x: -1, y: 0 })
+        // rotation after mirroring: (x, y) -> (-y, x)
+        let r = gui_transformed(p, 1, true, false)
+        assert r.contains(game_of_life.Cell { x: 0, y: -1 })
+        assert r.contains(game_of_life.Cell { x: -1, y: 0 })
+        // during placement the keys toggle the flags
+        let s = sample()
+        s.placing = true
+        let cmds: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        let _ = gui_on(mut s, GuiMsg.FlipH, move cmds)
+        let cmds_v: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        let _ = gui_on(mut s, GuiMsg.FlipV, move cmds_v)
+        assert s.place_flip_h
+        assert s.place_flip_v
+        // the commit puts the mirrored GLIDER at (0, 0): (1,-1) -> (-1,1), (0,-3) -> (0,3)
+        s.dragging = true
+        s.dragged = false
+        let bw: f32 = gui_board_w(GUI_WIN_W)
+        let bh: f32 = gui_board_h(GUI_WIN_H)
+        let cmds2: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        gui_on(mut s, GuiMsg.BoardUp { x: bw / 2.0, y: bh / 2.0, w: bw, h: bh }, move cmds2)
+        assert !s.placing
+        assert s.grid.cells.contains(game_of_life.Cell { x: -1, y: 1 })
+        assert s.grid.cells.contains(game_of_life.Cell { x: 0, y: 3 })
+        assert s.status.contains("mirrored")
+    }
+}
+
 test "speed keys raise and lower TPS within bounds and the delay follows" {
     provide { std.sys.Host } {
         let s = sample()

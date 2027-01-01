@@ -123,7 +123,8 @@ the top toolbar.
 | `space` | Start/Stop |
 | `n` | next generation |
 | `s` | seed (random seeding at the view center) |
-| `p` | two-stage placement: the preview follows the mouse, LMB puts, RMB rotates, esc cancels |
+| `p` | two-stage placement: the preview follows the mouse, LMB puts, RMB rotates, h/v mirror, esc cancels |
+| `h` / `v` | mirror the placement preview horizontally / vertically |
 | `i` | import a pattern from text |
 | `P` | print the cells to `cells.txt` |
 | `r` | reset |
@@ -172,6 +173,3 @@ add/replace and place, `esc` — cancel.
 
 MIT — see [LICENSE](LICENSE). Russian version of this README:
 [README_ru.md](README_ru.md).
-
-# TODO
- - Add pattern rotation when placing on the grid
