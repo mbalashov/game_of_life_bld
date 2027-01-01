@@ -206,23 +206,35 @@ test "panel row click selects the pattern" {
     }
 }
 
-test "the tick message advances only while running and re-arms the timer" {
+test "the async step catches up on due generations only while running" {
     provide { std.sys.Host } {
         let s = sample()
-        let cmds0: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
-        let out0 = gui_on(mut s, GuiMsg.Tick, move cmds0)
+        gui_run_generations(mut s)
         assert s.tick_counter == 0
-        assert ui.Cmds.is_empty(out0)
         s.running = true
         let _ = s.grid.cells.insert(game_of_life.Cell { x: -1, y: 0 })
         let _ = s.grid.cells.insert(game_of_life.Cell { x: 0, y: 0 })
         let _ = s.grid.cells.insert(game_of_life.Cell { x: 1, y: 0 })
-        let cmds1: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
-        let out1 = gui_on(mut s, GuiMsg.Tick, move cmds1)
+        // one generation is due: the step happened 150 ms ago, the tick is 100 ms
+        s.last_step_ns = std.time.wall_ns() - 150_000_000
+        gui_run_generations(mut s)
         assert s.tick_counter == 1
-        // the running loop schedules the next generation
-        assert ui.Cmds.len(out1) == 1
         assert s.grid.cells.contains(game_of_life.Cell { x: 0, y: -1 })
+    }
+}
+
+test "frame sync steps one generation per frame" {
+    provide { std.sys.Host } {
+        let s = sample()
+        s.running = true
+        s.sync_frames = true
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: -1, y: 0 })
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 0, y: 0 })
+        let _ = s.grid.cells.insert(game_of_life.Cell { x: 1, y: 0 })
+        // five ticks would be due, but frame sync never catches up
+        s.last_step_ns = std.time.wall_ns() - 500_000_000
+        gui_run_generations(mut s)
+        assert s.tick_counter == 1
     }
 }
 
@@ -236,8 +248,8 @@ test "auto stop settles a still life" {
         s.running = true
         let i: u64 = 0
         while i < 12 {
-            let cmds: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
-            gui_on(mut s, GuiMsg.Tick, move cmds)
+            s.last_step_ns = std.time.wall_ns() - 100_000_000
+            gui_run_generations(mut s)
             i += 1
         }
         assert !s.running
@@ -257,8 +269,8 @@ test "auto stop off keeps running" {
         s.running = true
         let i: u64 = 0
         while i < 12 {
-            let cmds: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
-            gui_on(mut s, GuiMsg.Tick, move cmds)
+            s.last_step_ns = std.time.wall_ns() - 100_000_000
+            gui_run_generations(mut s)
             i += 1
         }
         assert s.running

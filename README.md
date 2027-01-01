@@ -62,10 +62,11 @@ eight neighbours once in a hash map, then survivors and births are read from
 the count table — one hash pass per generation, two to three times faster
 than the old path, which recomputed each neighbourhood once per living
 neighbour (72 set lookups per cell). `./life-bench` measures it: about
-200–400 TPS on a ~12 000-cell random soup, depending on load. Note that in
-the GUI the generation loop shares the loop that presents frames, so on a
-software renderer the real TPS is capped by the frame rate (roughly 10 Hz
-on a software Vulkan driver); the bench measures the engine alone.
+200–400 TPS on a ~12 000-cell random soup, depending on load. In the GUI
+generations step on the frame loop's wake-ups and catch up on due
+generations, so the real TPS no longer depends on how fast frames present;
+`f` toggles frame-sync mode, where exactly one generation steps per frame.
+The bench measures the engine alone.
 
 ### GUI renderer
 
@@ -129,6 +130,7 @@ the top toolbar.
 | `c` | center the view |
 | `+` / `-` | zoom in/out |
 | PageUp / PageDown | generation speed (1..100 TPS; delay = 1000 / TPS ms) |
+| `f` | toggle frame sync: one generation per frame instead of catch-up |
 | `[` / `]` | select a pattern in the list |
 | arrows / `hjkl` | move the cursor (TUI only) |
 | `enter` | toggle the cell under the cursor (TUI only) |

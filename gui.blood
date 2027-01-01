@@ -32,7 +32,7 @@ const GUI_GAP: f32 = 8.0
 // fixed chrome heights: the board fills everything the panels leave over
 const GUI_TOOLBAR_H: f32 = 48.0
 const GUI_STATS_H: f32 = 22.0
-const GUI_HINT_H: f32 = 58.0
+const GUI_HINT_H: f32 = 72.0
 const GUI_PANEL_W: f32 = 224.0
 
 // cell edge in px: the zoom value itself (1..64 px, doubling); 8 px at start
@@ -47,7 +47,7 @@ const GUI_SEED_RADIUS_CAP: i64 = 1000
 // a drag must travel this far (pt) before it counts as a pan, not a click
 const GUI_DRAG_SLOP: f32 = 3.0
 
-const GUI_HINT: str = "space start/stop  n next  s seed  p place (LMB put, RMB rotate, esc cancel)  r reset  c center  i import  P print  [ ] pattern  , . seed count  < > radius  +- zoom  PageUp/Down tps  ctrl+t auto-stop  ctrl+s save  ctrl+o load  q quit | mouse: click toggle, drag pan, wheel zoom"
+const GUI_HINT: str = "space start/stop  n next  s seed  p place (LMB put, RMB rotate, esc cancel)  r reset  c center  i import  P print  [ ] pattern  , . seed count  < > radius  +- zoom  PageUp/Down tps  f frame-sync  ctrl+t auto-stop  ctrl+s save  ctrl+o load  q quit | mouse: click toggle, drag pan, wheel zoom"
 const GUI_HINT_IMPORT: str = "O = live cell; lines separated by ; (pasted lines are split on spaces)"
 
 // ---- messages ----
@@ -56,6 +56,7 @@ const GUI_HINT_IMPORT: str = "O = live cell; lines separated by ; (pasted lines 
 pub enum GuiMsg {
     Tick
     ToggleRun
+    ToggleSync
     Step
     SeedGrid
     PutPattern
@@ -96,6 +97,9 @@ pub struct GuiState {
     pub selected: u64,
     pub running: bool,
     pub auto_stop: bool,
+    // explicit frame-sync mode: generations step with frame changes instead
+    // of in the background task
+    pub sync_frames: bool,
     pub tick_counter: u64,
     pub tps: u64,
     // real speed measurement: a one-second window of generation counts,
@@ -107,6 +111,9 @@ pub struct GuiState {
     pub peak_tps_x10: u64,
     pub bound_streak: u64,
     pub last_tick_ns: i64,
+    // wall time of the last generation step: the catch-up loop counts due
+    // generations against it
+    pub last_step_ns: i64,
     pub cx: i64,
     pub cy: i64,
     pub zoom: u64,
@@ -140,6 +147,7 @@ pub fn gui_initial(patterns: Vec<game_of_life.Pattern>, patterns_path: str) -> G
         selected: 0,
         running: false,
         auto_stop: true,
+        sync_frames: false,
         tick_counter: 0,
         tps: GUI_TPS_START,
         win_start_ns: 0,
@@ -148,6 +156,7 @@ pub fn gui_initial(patterns: Vec<game_of_life.Pattern>, patterns_path: str) -> G
         peak_tps_x10: 0,
         bound_streak: 0,
         last_tick_ns: 0,
+        last_step_ns: 0,
         cx: 0,
         cy: 0,
         zoom: 8,
@@ -254,23 +263,62 @@ fn gui_step_tick(mut s: GuiState) {
     s.tick_counter += 1
     if s.auto_stop && s.grid.is_stable() {
         s.running = false
+        // stopped: no recomputation happens, so the real TPS is zero
+        s.meas_tps_x10 = 0
+        s.win_start_ns = 0
+        s.win_count = 0
+        s.last_tick_ns = 0
+        s.last_step_ns = 0
         s.status = "stable - auto stopped"
     }
 }
 
-fn gui_play_stop(mut s: GuiState) {
+fn gui_play_stop(mut s: GuiState) needs { std.sys.Clock } {
     s.running = !s.running
     if s.running {
         // the Python app ticks immediately on Start
         gui_step_tick(mut s)
+        s.last_step_ns = std.time.wall_ns()
     } else {
         // stopped: no recomputation happens, so the real TPS is zero
         s.meas_tps_x10 = 0
         s.win_start_ns = 0
         s.win_count = 0
         s.last_tick_ns = 0
+        s.last_step_ns = 0
     }
     s.status = if s.running { "running" } else { "stopped" }
+}
+
+// Step every generation that is due since the last step. The frame loop can
+// wake slower than the tick (a software present takes ~100 ms), so async mode
+// catches up by stepping the elapsed generations at once, capped to stay
+// responsive; frame-sync mode steps exactly one generation per frame instead.
+pub fn gui_run_generations(mut s: GuiState) needs { std.sys.Clock } {
+    if !s.running {
+        return
+    }
+    let now: i64 = std.time.wall_ns()
+    if s.sync_frames {
+        let w0: i64 = now
+        gui_step_tick(mut s)
+        gui_measure_tick(mut s, std.time.wall_ns() - w0)
+        s.last_step_ns = std.time.wall_ns()
+        return
+    }
+    let tick_ns: i64 = gui_tick_ms(s).to_i64() * 1_000_000
+    let due: u64 = 0
+    while now - s.last_step_ns >= tick_ns && due < 32 {
+        let w0: i64 = std.time.wall_ns()
+        gui_step_tick(mut s)
+        gui_measure_tick(mut s, std.time.wall_ns() - w0)
+        s.last_step_ns += tick_ns
+        due += 1
+    }
+    // fell far behind (a pause or a hiccup): resync to now instead of bursting
+    if now - s.last_step_ns > tick_ns * 4 {
+        s.last_step_ns = now
+    }
 }
 
 fn gui_seed_at_center(mut s: GuiState) {
@@ -526,9 +574,7 @@ pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> 
         GuiMsg.Tick => {
             // the timer may land after a Stop; only the running loop re-arms it
             if s.running {
-                let w0: i64 = std.time.wall_ns()
-                gui_step_tick(mut s)
-                gui_measure_tick(mut s, std.time.wall_ns() - w0)
+                gui_run_generations(mut s)
                 if s.running {
                     cmds.after(std.time.millis(gui_tick_ms(s).to_i64()), GuiMsg.Tick)
                 }
@@ -537,8 +583,13 @@ pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> 
         GuiMsg.ToggleRun => {
             gui_play_stop(mut s)
             if s.running {
+                // arm the first tick; the handler re-arms itself afterwards
                 cmds.after(std.time.millis(gui_tick_ms(s).to_i64()), GuiMsg.Tick)
             }
+        },
+        GuiMsg.ToggleSync => {
+            s.sync_frames = !s.sync_frames
+            s.status = if s.sync_frames { "frame sync on: step follows frames" } else { "frame sync off: step runs in background" }
         },
         GuiMsg.Step => gui_step_tick(mut s),
         GuiMsg.SeedGrid => gui_seed_at_center(mut s),
@@ -687,6 +738,8 @@ fn gui_stats(s: GuiState) -> str {
     t.push("  Tick: ")
     std.text.push_u64(mut t, gui_tick_ms(s))
     t.push(" ms")
+    t.push("  Sync: ")
+    t.push(if s.sync_frames { "on" } else { "off" })
     t.push("   ")
     t.push(if s.running { "running" } else { "stopped" })
     if s.status.len() > 0 {
@@ -834,6 +887,7 @@ fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
     v.key(ui.KeyIn.Char { ch: '-' }, ui.Mods {}, .ZoomOut)
     v.key(ui.KeyIn.PageUp, ui.Mods {}, .SpeedUp)
     v.key(ui.KeyIn.PageDown, ui.Mods {}, .SpeedDown)
+    v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .ToggleSync)
     v.key(ui.KeyIn.Char { ch: '[' }, ui.Mods {}, .CyclePattern { dir: -1 })
     v.key(ui.KeyIn.Char { ch: ']' }, ui.Mods {}, .CyclePattern { dir: 1 })
     v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods {}, .SeedCountStep { dir: -1 })
@@ -921,6 +975,8 @@ pub fn main() -> u8 {
             std.text.push_u64(mut state.status, patterns.len())
             state.status.push(" patterns incl. sets")
         }
+        // generations step in the tick loop (async catch-up) or, with frame
+        // sync on, once per frame; the loop no longer caps the generation rate
         ui.run("Game of Life", GUI_WIN_W, GUI_WIN_H, state, gui_draw, { mut s, move msg, move cmds => gui_on(mut s, move msg, move cmds) })
     }
 }
