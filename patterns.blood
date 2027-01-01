@@ -175,12 +175,6 @@ pub fn sets_load_into(mut out: Vec<Pattern>, names: Vec<str>) needs { std.sys.Fs
     }
 }
 
-pub fn sets_load(names: Vec<str>) -> Vec<Pattern> needs { std.sys.Fs } {
-    let out: Vec<Pattern> = Vec.new<Pattern>()
-    sets_load_into(mut out, names)
-    out
-}
-
 // ---- save ----
 
 // Serialize patterns back to patterns.json text (compact, like json.dump without indent).

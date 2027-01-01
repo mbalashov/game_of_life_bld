@@ -111,19 +111,22 @@ test "sets load from the sets directory" {
         // a missing set contributes nothing
         let missing: Vec<str> = Vec.new<str>()
         missing.push("no_such_set")
-        let none: Vec<Pattern> = sets_load(missing)
+        let none: Vec<Pattern> = Vec.new<Pattern>()
+        sets_load_into(mut none, missing)
         assert none.len() == 0
         // one named set
         let sp: Vec<str> = Vec.new<str>()
         sp.push("spaceships")
-        let ships: Vec<Pattern> = sets_load(sp)
+        let ships: Vec<Pattern> = Vec.new<Pattern>()
+        sets_load_into(mut ships, sp)
         assert ships.len() == 5
         assert ships[0].name == "LWSS"
         assert ships[0].cells.len() == 9
         // "all" expands to every shipped set
         let all: Vec<str> = Vec.new<str>()
         all.push("all")
-        let pats: Vec<Pattern> = sets_load(all)
+        let pats: Vec<Pattern> = Vec.new<Pattern>()
+        sets_load_into(mut pats, all)
         assert pats.len() >= 11
         let wanted: u64 = 0
         for p in pats {

@@ -1,0 +1,47 @@
+namespace game_of_life.bench
+
+// Headless engine benchmark: steps a dense random soup and reports the
+// generation rate (TPS). Not part of the app; build and run with:
+//   blood build game_of_life.bench.main -o ./life-bench
+//   ./life-bench
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        // a dense soup keeps churning for many generations, unlike a blob
+        let n: u64 = 19000
+        let radius: i64 = 100
+        let gens: u64 = 50
+        let g = game_of_life.Grid.new()
+        g.seed(mut std.rand.seeded(12345), game_of_life.Offset { dx: 0, dy: 0 }, n, radius)
+        let pop0: i64 = g.get_cell_count()
+        let t0: i64 = std.time.wall_ns()
+        let i: u64 = 0
+        while i < gens {
+            g.step()
+            i += 1
+        }
+        let t1: i64 = std.time.wall_ns()
+        let total_ns: i64 = t1 - t0
+        let per_gen: i64 = if gens > 0 { total_ns / gens.to_i64() } else { total_ns }
+        let tps: u64 = if per_gen > 0 { 1_000_000_000 / per_gen.to_u64() } else { 0 }
+        let out: str = "soup seed="
+        std.text.push_u64(mut out, n)
+        out.push(" radius=")
+        std.text.push_i64(mut out, radius)
+        out.push(" pop0=")
+        std.text.push_i64(mut out, pop0)
+        out.push(" pop_end=")
+        std.text.push_i64(mut out, g.get_cell_count())
+        out.push(" gens=")
+        std.text.push_u64(mut out, gens)
+        out.push(" total_ms=")
+        std.text.push_u64(mut out, (total_ns / 1_000_000).to_u64())
+        out.push(" us_per_gen=")
+        std.text.push_u64(mut out, (per_gen / 1000).to_u64())
+        out.push(" tps=")
+        std.text.push_u64(mut out, tps)
+        out.push("\n")
+        let _ = std.sys.Stdio.write_out_or_broken_pipe(out) ?? false
+        0
+    }
+}
