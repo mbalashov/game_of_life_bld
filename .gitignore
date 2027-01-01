@@ -2,4 +2,5 @@
 /.idea/
 /life
 /life-gui
-cells.txt/life-bench
+/life-bench
+cells.txt
