@@ -14,6 +14,9 @@ namespace game_of_life
 // ---- constants ----
 
 const TICK_MS: i64 = 100
+// generation tick bounds: 10 ms is the original Python rate (100 gen/s)
+const TICK_MS_MIN: u64 = 10
+const TICK_MS_MAX: u64 = 1000
 
 const EMPTY_CH: str = " "
 const CELL_CH: str = "█"
@@ -59,6 +62,12 @@ pub struct AppState {
     pub running: bool,
     pub auto_stop: bool,
     pub tick_counter: u64,
+    pub tick_ms: u64,
+    pub last_step_ns: i64,
+    // startup set merge: ctrl+s asks whether to keep the set patterns
+    pub sets_merged: bool,
+    pub base_count: u64,
+    pub confirming_save: bool,
     pub cursor: Cell,
     pub cx: i64,
     pub cy: i64,
@@ -211,6 +220,8 @@ fn top_bar(s: AppState) -> str {
     std.text.push_i64(mut t, s.seed_radius)
     t.push("   AutoStop: ")
     t.push(if s.auto_stop { "on" } else { "off" })
+    t.push("   TPS: ")
+    std.text.push_u64(mut t, 1000 / s.tick_ms)
     t.push("   ")
     t.push(if s.running { "running" } else { "stopped" })
     if s.status.len() > 0 {
@@ -303,21 +314,55 @@ fn draw_import(s: AppState, mut v: tui.View<Msg>) {
 
 // grid.py: next() — one generation plus the counters and the auto-stop check.
 fn step_tick(mut s: AppState) {
-    s.grid.step()
+    let stable: bool = step_gen(mut s.grid, s.auto_stop)
     s.tick_counter += 1
-    if s.auto_stop && s.grid.is_stable() {
+    if stable {
         s.running = false
         s.status = "stable - auto stopped"
     }
 }
 
-fn handle_msg(msg: Msg, mut s: AppState) -> tui.Action {
+fn speed_up(mut s: AppState) {
+    if s.tick_ms > TICK_MS_MIN {
+        s.tick_ms = std.num.max(s.tick_ms / 2, TICK_MS_MIN)
+        s.status = speed_status(s)
+    }
+}
+
+fn speed_down(mut s: AppState) {
+    if s.tick_ms < TICK_MS_MAX {
+        s.tick_ms = std.num.min(s.tick_ms * 2, TICK_MS_MAX)
+        s.status = speed_status(s)
+    }
+}
+
+fn speed_status(s: AppState) -> str {
+    let t: str = "speed: "
+    std.text.push_u64(mut t, 1000 / s.tick_ms)
+    t.push(" TPS")
+    t
+}
+
+fn handle_msg(msg: Msg, mut s: AppState) -> tui.Action needs { std.sys.Clock } {
     match msg {
         Msg.Tick => {
             if !s.running {
                 return tui.Action.None
             }
-            step_tick(mut s)
+            if s.last_step_ns == 0 {
+                // first tick after arming: step one generation, then arm the clock
+                step_tick(mut s)
+                s.last_step_ns = std.time.wall_ns()
+                return tui.Action.Redraw
+            }
+            // the ticker wakes at a fixed rate; catch up on due generations
+            let (n, last) = step_due(mut s.grid, s.last_step_ns, s.tick_ms, false, s.auto_stop)
+            s.last_step_ns = last
+            s.tick_counter += n
+            if s.auto_stop && s.grid.is_stable() {
+                s.running = false
+                s.status = "stable - auto stopped"
+            }
             tui.Action.Redraw
         },
     }
@@ -325,11 +370,14 @@ fn handle_msg(msg: Msg, mut s: AppState) -> tui.Action {
 
 // ---- actions (the bottom buttons of the tkinter app) ----
 
-fn play_stop(mut s: AppState) {
+fn play_stop(mut s: AppState) needs { std.sys.Clock } {
     s.running = !s.running
     if s.running {
         // the Python app ticks immediately on Start
         step_tick(mut s)
+        s.last_step_ns = std.time.wall_ns()
+    } else {
+        s.last_step_ns = 0
     }
     s.status = if s.running { "running" } else { "stopped" }
 }
@@ -424,46 +472,52 @@ fn seed_radius_step(mut s: AppState, dir: i64) {
 
 // ---- persistence ----
 
-fn save_patterns(mut s: AppState) needs { std.sys.Fs } {
-    let text: str = patterns_save(s.patterns)
-    let written: Result<(), std.sys.IoError> = try std.sys.write_text(s.patterns_path, text)
+// Ctrl+S: when sets were merged at startup, ask whether to include them.
+fn request_save(mut s: AppState) needs { std.sys.Fs } {
+    if s.sets_merged && !s.confirming_save {
+        s.confirming_save = true
+        s.status = "save: include set patterns? [y] all, [b] base only, esc cancel"
+        return
+    }
+    save_patterns(mut s, true)
+}
+
+fn save_patterns(mut s: AppState, all: bool) needs { std.sys.Fs } {
+    let n: u64 = if all || !s.sets_merged { s.patterns.len() } else { s.base_count }
+    let to_write: Vec<Pattern> = s.patterns.slice(0, n)
+    let written: bool = patterns_write(s.patterns_path, to_write)
     let msg: str = "saved "
-    std.text.push_u64(mut msg, s.patterns.len())
+    std.text.push_u64(mut msg, to_write.len())
     msg.push(" patterns")
-    if written is .Err(_) {
+    if !written {
         msg = "save failed"
     }
     s.status = msg
+    s.confirming_save = false
 }
 
 fn load_patterns(mut s: AppState) needs { std.sys.Fs } {
-    let text: str = std.sys.Fs.read_text(s.patterns_path) ?? ""
-    let pats: Vec<Pattern> = patterns_load(text) ?? Vec.new<Pattern>()
-    if pats.len() > 0 {
-        s.patterns = pats
-        s.selected = 0
-        let msg: str = "loaded "
-        std.text.push_u64(mut msg, s.patterns.len())
-        msg.push(" patterns")
-        s.status = msg
-    } else {
-        s.status = "load failed or empty"
+    match patterns_read(s.patterns_path) {
+        .Some(pats) => {
+            s.patterns = pats
+            s.selected = 0
+            s.base_count = s.patterns.len()
+            s.sets_merged = false
+            let msg: str = "loaded "
+            std.text.push_u64(mut msg, s.patterns.len())
+            msg.push(" patterns")
+            s.status = msg
+        },
+        .None => {
+            s.status = "load failed or empty"
+        },
     }
 }
 
 // The Python app prints the cell list to stdout; inside the alt-screen TUI raw
 // stdout writes would be lost, so the list goes to cells.txt instead.
 fn print_cells(mut s: AppState) needs { std.sys.Fs } {
-    let out: str = "["
-    let first: bool = true
-    for c in s.grid.cells.items_view() {
-        if !first {
-            out.push(", ")
-        }
-        first = false
-        out.push(c.repr())
-    }
-    out.push("]")
+    let out: str = cells_dump(s.grid)
     let written: Result<(), std.sys.IoError> = try std.sys.write_text("./cells.txt", out)
     let msg: str = "printed "
     std.text.push_i64(mut msg, s.grid.get_cell_count())
@@ -625,7 +679,7 @@ fn import_key(code: u32, mods: u8, mut s: AppState) -> tui.Action {
 
 // ---- input ----
 
-pub fn handle_key(code: u32, mods: u8, mut s: AppState) -> tui.Action needs { std.sys.Fs } {
+pub fn handle_key(code: u32, mods: u8, mut s: AppState) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
     let m: u8 = mods & tui.engine.KEY_MOD_MASK
     let ctrl = (m & terminal.MOD_CTRL) != 0
     let shift = (m & terminal.MOD_SHIFT) != 0
@@ -636,11 +690,26 @@ pub fn handle_key(code: u32, mods: u8, mut s: AppState) -> tui.Action needs { st
         return import_key(code, mods, mut s)
     }
 
+    // the save question takes every key: y saves all, b saves the base only
+    if s.confirming_save {
+        if code == 'y' {
+            save_patterns(mut s, true)
+            return tui.Action.Redraw
+        }
+        if code == 'b' {
+            save_patterns(mut s, false)
+            return tui.Action.Redraw
+        }
+        s.confirming_save = false
+        s.status = "save cancelled"
+        return tui.Action.Redraw
+    }
+
     if ctrl && !shift && !alt && !os_mod {
         match code {
             KC => return tui.Action.None, // ctrl+c exits cleanly through Host.close
             KSAVE => {
-                save_patterns(mut s)
+                request_save(mut s)
                 return tui.Action.Redraw
             },
             KLOAD => {
@@ -683,6 +752,14 @@ pub fn handle_key(code: u32, mods: u8, mut s: AppState) -> tui.Action needs { st
     }
     if code == terminal.KEY_RIGHT {
         move_cursor(mut s, 1, 0)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_PAGE_UP {
+        speed_up(mut s)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        speed_down(mut s)
         return tui.Action.Redraw
     }
 
@@ -835,7 +912,7 @@ fn handle_mouse(kind: u8, button: u8, col: u32, row: u32, mut s: AppState) -> tu
     tui.Action.None
 }
 
-pub fn handle_event(ev: terminal.Event, rx: [u8], mut s: AppState) -> tui.Action needs { std.sys.Fs } {
+pub fn handle_event(ev: terminal.Event, rx: [u8], mut s: AppState) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
     match ev {
         terminal.Event.Resize { cols, rows, width: _, height: _, inband: _ } => {
             s.view_cols = cols.to_u64()
@@ -887,6 +964,11 @@ pub fn initial_state(patterns: Vec<Pattern>, patterns_path: str, rows: u64, cols
         running: false,
         auto_stop: true,
         tick_counter: 0,
+        tick_ms: TICK_MS.to_u64(),
+        last_step_ns: 0,
+        sets_merged: false,
+        base_count: 0,
+        confirming_save: false,
         cursor: Cell { x: 0, y: 0 },
         cx: 0,
         cy: 0,
@@ -926,12 +1008,16 @@ pub fn main() -> u8 {
         let ws = std.os.term_winsize(0) ?? std.sys.Winsize { rows: 24, cols: 80, x_pixels: 0, y_pixels: 0 }
         let state = initial_state(patterns, patterns_path, ws.rows.to_u64(), ws.cols.to_u64())
         if patterns.len() > n_base {
+            state.sets_merged = true
+            state.base_count = n_base
             state.status = "loaded "
             std.text.push_u64(mut state.status, patterns.len())
             state.status.push(" patterns incl. sets")
+        } else {
+            state.base_count = n_base
         }
 
-        let config = tui.RunConfig { title: "game of life", tick_ms: TICK_MS.to_u64() }
+        let config = tui.RunConfig { title: "game of life", tick_ms: 10 }
         let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
@@ -949,7 +1035,7 @@ pub fn main() -> u8 {
                 loop {
                     // sleep wakes with Cancelled when the scope is cancelled;
                     // ?? defaults that expected failure, the flag check ends the loop
-                    let _ = std.tasks.sleep(std.time.millis(TICK_MS)) ?? ()
+                    let _ = std.tasks.sleep(std.time.millis(10)) ?? ()
                     if !alive.load(std.sync.Ordering.Relaxed) {
                         break
                     }

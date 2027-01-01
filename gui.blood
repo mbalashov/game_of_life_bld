@@ -48,7 +48,7 @@ const GUI_SEED_RADIUS_CAP: i64 = 1000
 const GUI_DRAG_SLOP: f32 = 3.0
 
 const GUI_HINT: str = "space start/stop  n next  s seed  p place (LMB put, RMB rotate, h/v mirror, esc cancel)  r reset  c center  i import  P print  [ ] pattern  , . seed count  < > radius  +- zoom  PageUp/Down tps  f frame-sync  ctrl+t auto-stop  ctrl+s save  ctrl+o load  q quit | mouse: click toggle, drag pan, wheel zoom"
-const GUI_HINT_IMPORT: str = "O = live cell; lines separated by ; (pasted lines are split on spaces)"
+const GUI_HINT_IMPORT: str = "O = live cell grid, or paste RLE text (conwaylife format); lines split on spaces"
 
 // ---- messages ----
 
@@ -67,6 +67,8 @@ pub enum GuiMsg {
     ToggleAutoStop
     PrintCells
     SavePatterns
+    SaveAll
+    SaveBase
     LoadPatterns
     OpenImport
     CancelImport
@@ -136,6 +138,10 @@ pub struct GuiState {
     pub place_flip_v: bool,
     pub place_cx: i64,
     pub place_cy: i64,
+    // startup set merge: ctrl+s asks whether to keep the set patterns
+    pub sets_merged: bool,
+    pub base_count: u64,
+    pub confirming_save: bool,
     // import form
     pub importing: bool,
     pub import_name: str,
@@ -179,6 +185,9 @@ pub fn gui_initial(patterns: Vec<game_of_life.Pattern>, patterns_path: str) -> G
         place_flip_v: false,
         place_cx: 0,
         place_cy: 0,
+        sets_merged: false,
+        base_count: 0,
+        confirming_save: false,
         importing: false,
         import_name: "",
         import_body: "",
@@ -463,46 +472,52 @@ fn gui_seed_radius_step(mut s: GuiState, dir: i64) {
 
 // ---- persistence ----
 
-fn gui_save_patterns(mut s: GuiState) needs { std.sys.Fs } {
-    let text: str = game_of_life.patterns_save(s.patterns)
-    let written: Result<(), std.sys.IoError> = try std.sys.write_text(s.patterns_path, text)
+// Ctrl+S: when sets were merged at startup, ask whether to include them.
+fn gui_request_save(mut s: GuiState) needs { std.sys.Fs } {
+    if s.sets_merged && !s.confirming_save {
+        s.confirming_save = true
+        s.status = "save: include set patterns? y = all, b = base only, any other key cancels"
+        return
+    }
+    gui_save_patterns(mut s, true)
+}
+
+fn gui_save_patterns(mut s: GuiState, all: bool) needs { std.sys.Fs } {
+    let n: u64 = if all || !s.sets_merged { s.patterns.len() } else { s.base_count }
+    let to_write: Vec<game_of_life.Pattern> = s.patterns.slice(0, n)
+    let written: bool = game_of_life.patterns_write(s.patterns_path, to_write)
     let msg: str = "saved "
-    std.text.push_u64(mut msg, s.patterns.len())
+    std.text.push_u64(mut msg, to_write.len())
     msg.push(" patterns")
-    if written is .Err(_) {
+    if !written {
         msg = "save failed"
     }
     s.status = msg
+    s.confirming_save = false
 }
 
 fn gui_load_patterns(mut s: GuiState) needs { std.sys.Fs } {
-    let text: str = std.sys.Fs.read_text(s.patterns_path) ?? ""
-    let pats: Vec<game_of_life.Pattern> = game_of_life.patterns_load(text) ?? Vec.new<game_of_life.Pattern>()
-    if pats.len() > 0 {
-        s.patterns = pats
-        s.selected = 0
-        let msg: str = "loaded "
-        std.text.push_u64(mut msg, s.patterns.len())
-        msg.push(" patterns")
-        s.status = msg
-    } else {
-        s.status = "load failed or empty"
+    match game_of_life.patterns_read(s.patterns_path) {
+        .Some(pats) => {
+            s.patterns = pats
+            s.selected = 0
+            s.base_count = s.patterns.len()
+            s.sets_merged = false
+            let msg: str = "loaded "
+            std.text.push_u64(mut msg, s.patterns.len())
+            msg.push(" patterns")
+            s.status = msg
+        },
+        .None => {
+            s.status = "load failed or empty"
+        },
     }
 }
 
 // The Python app prints the cell list to stdout; a GUI app has no console, so the
 // list goes to cells.txt (same as the TUI version).
 fn gui_print_cells(mut s: GuiState) needs { std.sys.Fs } {
-    let out: str = "["
-    let first: bool = true
-    for c in s.grid.cells.items_view() {
-        if !first {
-            out.push(", ")
-        }
-        first = false
-        out.push(c.repr())
-    }
-    out.push("]")
+    let out: str = game_of_life.cells_dump(s.grid)
     let written: Result<(), std.sys.IoError> = try std.sys.write_text("./cells.txt", out)
     let msg: str = "printed "
     std.text.push_i64(mut msg, s.grid.get_cell_count())
@@ -547,25 +562,28 @@ pub fn gui_parse_body(body: str) -> Vec<str> {
 fn gui_confirm_import(mut s: GuiState) {
     s.importing = false
     let name: str = s.import_name.clone()
-    let lines = gui_parse_body(s.import_body)
-    let cells: Vec<game_of_life.Cell> = Vec.new<game_of_life.Cell>()
-    let y: u64 = 0
-    for line in lines {
-        let x: u64 = 0
-        for ch in line.chars() {
-            let cp: u32 = ch
-            if cp == 79 { // 'O'
-                cells.push(game_of_life.Cell { x: x.to_i64(), y: y.to_i64() })
+    // RLE first (the conwaylife format); fall back to the 'O' grid text
+    let cells: Vec<game_of_life.Cell> = game_of_life.rle_cells(s.import_body) ?? Vec.new<game_of_life.Cell>()
+    if cells.len() == 0 {
+        let lines = gui_parse_body(s.import_body)
+        let y: u64 = 0
+        for line in lines {
+            let x: u64 = 0
+            for ch in line.chars() {
+                let cp: u32 = ch
+                if cp == 79 { // 'O'
+                    cells.push(game_of_life.Cell { x: x.to_i64(), y: y.to_i64() })
+                }
+                x += 1
             }
-            x += 1
+            y += 1
         }
-        y += 1
     }
     // reset the form
     s.import_name = ""
     s.import_body = ""
     if name.len() == 0 || cells.len() == 0 {
-        s.status = "import needs a name and O cells"
+        s.status = "import needs a name and cells (O grid or RLE)"
         return
     }
     let pattern: game_of_life.Pattern = game_of_life.Pattern { name, cells }
@@ -592,6 +610,18 @@ fn gui_confirm_import(mut s: GuiState) {
 // ---- message handling ----
 
 pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> ui.Cmds<GuiMsg> needs { std.sys.Fs, std.sys.Clock } {
+    // the save question takes every key: y saves all, b the base only
+    if s.confirming_save {
+        match move msg {
+            GuiMsg.SaveAll => gui_save_patterns(mut s, true),
+            GuiMsg.SaveBase => gui_save_patterns(mut s, false),
+            _ => {
+                s.confirming_save = false
+                s.status = "save cancelled"
+            },
+        }
+        return cmds
+    }
     match move msg {
         GuiMsg.Tick => {
             // the timer may land after a Stop; only the running loop re-arms it
@@ -672,7 +702,10 @@ pub fn gui_on(mut s: GuiState, move msg: GuiMsg, move cmds: ui.Cmds<GuiMsg>) -> 
             s.status = if s.auto_stop { "auto stop on" } else { "auto stop off" }
         },
         GuiMsg.PrintCells => gui_print_cells(mut s),
-        GuiMsg.SavePatterns => gui_save_patterns(mut s),
+        GuiMsg.SavePatterns => gui_request_save(mut s),
+        // y/b only mean anything while the save question is up; elsewhere ignore
+        GuiMsg.SaveAll => {},
+        GuiMsg.SaveBase => {},
         GuiMsg.LoadPatterns => gui_load_patterns(mut s),
         GuiMsg.OpenImport => gui_start_import(mut s),
         GuiMsg.CancelImport => gui_cancel_import(mut s),
@@ -936,6 +969,9 @@ fn gui_draw(s: GuiState, mut v: ui.View<GuiMsg>) {
     v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .SavePatterns)
     v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { ctrl: true }, .LoadPatterns)
     v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .LoadPatterns)
+    // answered only while the ctrl+s save question is up
+    v.key(ui.KeyIn.Char { ch: 'y' }, ui.Mods {}, .SaveAll)
+    v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods {}, .SaveBase)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
     let root = v.style(ui.Style { pad: ui.Insets.all(GUI_PAD), bg: .Some(t.bg) })
     v.col("root", ui.Box { h: .Fill, gap: GUI_GAP, style: root }) { mut v =>
@@ -1007,9 +1043,13 @@ pub fn main() -> u8 {
         game_of_life.sets_load_into(mut patterns, cli.sets)
         let state = gui_initial(patterns, patterns_path)
         if patterns.len() > n_base {
+            state.sets_merged = true
+            state.base_count = n_base
             state.status = "loaded "
             std.text.push_u64(mut state.status, patterns.len())
             state.status.push(" patterns incl. sets")
+        } else {
+            state.base_count = n_base
         }
         // generations step in the tick loop (async catch-up) or, with frame
         // sync on, once per frame; the loop no longer caps the generation rate

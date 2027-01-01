@@ -147,6 +147,119 @@ pub fn cli_usage() -> str {
 
 // ---- pattern sets ----
 
+// Write the library to path; false on IO failure.
+pub fn patterns_write(path: str, patterns: Vec<Pattern>) -> bool needs { std.sys.Fs } {
+    let text: str = patterns_save(patterns)
+    let written: Result<(), std.sys.IoError> = try std.sys.write_text(path, text)
+    if written is .Err(_) {
+        return false
+    }
+    true
+}
+
+// Read the library from path; None when missing, broken or empty.
+pub fn patterns_read(path: str) -> Option<Vec<Pattern>> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) ?? ""
+    let pats: Vec<Pattern> = patterns_load(text) ?? Vec.new<Pattern>()
+    if pats.len() > 0 {
+        return .Some(pats)
+    }
+    .None
+}
+
+// Parse RLE text (the conwaylife format) into cells: comment and header
+// lines are skipped, tokens are run-length encoded o/b/$. None when the
+// body is empty or unreasonably large.
+pub fn rle_cells(text: str) -> Option<Vec<Cell>> {
+    let cells: Vec<Cell> = Vec.new<Cell>()
+    let y: i64 = 0
+    let done: bool = false
+    let line: str = ""
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if cp == 10 {
+            // line boundary: comments and the "x =" header are skipped
+            if line.len() > 0 && !line.starts_with("#") && !line.contains("x =") {
+                let lx: i64 = 0
+                let ly: i64 = y
+                let run: i64 = 0
+                let have: bool = false
+                for lch in line.chars() {
+                    let lcp: u32 = lch
+                    if lcp >= 48 && lcp <= 57 {
+                        run = run * 10 + (lcp - 48).to_i64()
+                        have = true
+                    } else {
+                        let n: i64 = if have { run } else { 1 }
+                        if lcp == 111 { // o
+                            let k: i64 = 0
+                            while k < n {
+                                if cells.len() >= 1_000_000 {
+                                    return .None
+                                }
+                                cells.push(Cell { x: lx + k, y: ly })
+                                k += 1
+                            }
+                            lx += n
+                        } else if lcp == 98 { // b
+                            lx += n
+                        } else if lcp == 36 { // $
+                            ly += n
+                            lx = 0
+                        }
+                        run = 0
+                        have = false
+                    }
+                }
+                y = ly + 1
+            }
+            line = ""
+        } else if cp == 33 { // !
+            done = true
+        } else if !done {
+            line.push(char_str(cp))
+        }
+    }
+    // a last line without a trailing newline still counts
+    if line.len() > 0 && !line.starts_with("#") && !line.contains("x =") {
+        let lx: i64 = 0
+        let ly: i64 = y
+        let run: i64 = 0
+        let have: bool = false
+        for lch in line.chars() {
+            let lcp: u32 = lch
+            if lcp >= 48 && lcp <= 57 {
+                run = run * 10 + (lcp - 48).to_i64()
+                have = true
+            } else {
+                let n: i64 = if have { run } else { 1 }
+                if lcp == 111 { // o
+                    let k: i64 = 0
+                    while k < n {
+                        if cells.len() >= 1_000_000 {
+                            return .None
+                        }
+                        cells.push(Cell { x: lx + k, y: ly })
+                        k += 1
+                    }
+                    lx += n
+                } else if lcp == 98 { // b
+                    lx += n
+                } else if lcp == 36 { // $
+                    ly += n
+                    lx = 0
+                }
+                run = 0
+                have = false
+            }
+        }
+    }
+    if cells.len() == 0 {
+        return .None
+    }
+    .Some(cells)
+}
+
 // Load the sets named on the command line into `out`. "all" expands to
 // every *.json in ./sets/. A missing or broken file contributes nothing
 // instead of failing the boot (same policy as the main library file).

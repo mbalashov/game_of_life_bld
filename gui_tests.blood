@@ -576,3 +576,58 @@ test "a sustained run of engine-bound gaps raises the peak real TPS" {
         assert s3.bound_streak == 0
     }
 }
+test "the import form accepts RLE text" {
+    provide { std.sys.Host } {
+        let s = sample()
+        s.import_name = "GLIDER_RLE"
+        s.import_body = "bob$$2bo$$3o!"
+        let cmds: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        let _ = on_gui(mut s, GuiMsg.ConfirmImport, move cmds)
+        assert s.status.contains("imported")
+        // placed at the view center (0, 0): the glider RLE cells
+        assert s.grid.cells.contains(game_of_life.Cell { x: 1, y: 0 })
+        assert s.grid.cells.contains(game_of_life.Cell { x: 2, y: 1 })
+        assert s.grid.cells.contains(game_of_life.Cell { x: 0, y: 2 })
+    }
+}
+
+test "ctrl+s asks about merged sets and saves base or all" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gol-gui-save")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = std.path.join(std.r#test.TempDir.path(tmp), "patterns.json")
+        let cells: Vec<game_of_life.Cell> = Vec.new<game_of_life.Cell>()
+        cells.push(game_of_life.Cell { x: 0, y: 0 })
+        let base: Vec<game_of_life.Pattern> = Vec.new<game_of_life.Pattern>()
+        base.push(game_of_life.Pattern { name: "BLOCK", cells })
+        assert game_of_life.patterns_write(path, base)
+        let s = sample()
+        s.patterns_path = path.clone()
+        // the in-memory library: the base BLOCK plus one merged set pattern
+        s.patterns = base
+        let extra: Vec<game_of_life.Cell> = Vec.new<game_of_life.Cell>()
+        extra.push(game_of_life.Cell { x: 1, y: 1 })
+        s.patterns.push(game_of_life.Pattern { name: "SET_ONE", cells: extra })
+        s.sets_merged = true
+        s.base_count = 1
+        // ctrl+s raises the question instead of writing
+        let cmds: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        let _ = on_gui(mut s, GuiMsg.SavePatterns, move cmds)
+        assert s.confirming_save
+        // b keeps the base library only
+        let cmds_b: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        let _ = on_gui(mut s, GuiMsg.SaveBase, move cmds_b)
+        assert !s.confirming_save
+        let back: Vec<game_of_life.Pattern> = game_of_life.patterns_read(path) ?? Vec.new<game_of_life.Pattern>()
+        assert back.len() == 1
+        assert back[0].name == "BLOCK"
+        // y writes everything (the sets are still merged, so it asks again)
+        let cmds2: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        let _ = on_gui(mut s, GuiMsg.SavePatterns, move cmds2)
+        assert s.confirming_save
+        let cmds_y: ui.Cmds<GuiMsg> = ui.Cmds.new<GuiMsg>()
+        let _ = on_gui(mut s, GuiMsg.SaveAll, move cmds_y)
+        let back2: Vec<game_of_life.Pattern> = game_of_life.patterns_read(path) ?? Vec.new<game_of_life.Pattern>()
+        assert back2.len() == 2
+    }
+}

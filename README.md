@@ -19,7 +19,7 @@ interfaces:
 You need a Blood toolchain (verified on v0.0.29) and Clang 16+.
 
 ```sh
-blood test    # tests (75: model, patterns, TUI, GUI)
+blood test    # tests (85: model, patterns, TUI, GUI)
 blood check   # static check
 blood lint    # linter
 ```
@@ -138,18 +138,20 @@ the top toolbar.
 | `,` / `.` | seed cell count −/+ |
 | `<` / `>` | seed radius −/+ |
 | `ctrl+t` | auto-stop on stability |
-| `ctrl+s` | save the patterns to `patterns.json` |
+| `ctrl+s` | save the patterns to `patterns.json`; when sets were merged at startup it asks: `y` = all, `b` = base only |
 | `ctrl+o` | load the patterns from `patterns.json` |
 | `q` / `ctrl+c` / `esc` | quit |
 
 Mouse (both versions): click — toggle a cell (only while the simulation is stopped),
 drag — pan, wheel — zoom, click on the pattern panel — select a pattern.
 
-Import (`i`) — a separate page/screen: the pattern name and its body. TUI: `Tab`
-switches fields, `enter` starts a new line, `backspace` edits, paste from the
-clipboard works. GUI: two text fields; body lines are separated by `;` (a pasted
-multi-line block is normalized to spaces and split on those too). `ctrl+s` —
-add/replace and place, `esc` — cancel.
+Import (`i`) — a separate page/screen: the pattern name and its body. The body
+is either an `O` grid (living cells as `O`) or RLE text in the conwaylife
+format (`o`/`b` runs, `$` line breaks, `#` comments; RLE is tried first).
+TUI: `Tab` switches fields, `enter` starts a new line, `backspace` edits,
+paste from the clipboard works. GUI: two text fields; body lines are separated
+by `;` (a pasted multi-line block is normalized to spaces and split on those
+too). `ctrl+s` — add/replace and place, `esc` — cancel.
 
 ## Notes on rendering and behavior
 

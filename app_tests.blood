@@ -26,7 +26,7 @@ fn sample() -> AppState needs { std.sys.Clock } {
     initial_state(pats, "./patterns.json", 24, 80)
 }
 
-fn send(ev: terminal.Event, mut s: AppState) -> tui.Action needs { std.sys.Fs } {
+fn send(ev: terminal.Event, mut s: AppState) -> tui.Action needs { std.sys.Fs, std.sys.Clock } {
     handle_event(ev, [], mut s)
 }
 
@@ -250,6 +250,9 @@ test "auto stop settles a still life" {
         s.running = true
         let i: u64 = 0
         while i < 12 {
+            // the deadline loop steps what is due: age the clock by one tick
+            // so each iteration represents one real tick interval
+            s.last_step_ns -= s.tick_ms.to_i64() * 1_000_000
             handle_msg(Msg.Tick, mut s)
             i += 1
         }
@@ -478,5 +481,76 @@ test "draw shows the import page" {
         assert app.contains("Import pattern")
         assert app.contains("name: T")
         assert app.contains("ctrl+s put")
+    }
+}
+test "PageUp and PageDown double and halve the tick delay within bounds" {
+    provide { std.sys.Host } {
+        let s = sample()
+        s.tick_ms = 100
+        send(key(terminal.KEY_PAGE_UP, 0), mut s)
+        assert s.tick_ms == 50
+        send(key(terminal.KEY_PAGE_UP, 0), mut s)
+        assert s.tick_ms == 25
+        send(key(terminal.KEY_PAGE_DOWN, 0), mut s)
+        assert s.tick_ms == 50
+        // the floor is 10 ms (100 TPS) and the ceiling 1000 ms (1 TPS)
+        let i: u64 = 0
+        while i < 10 {
+            send(key(terminal.KEY_PAGE_UP, 0), mut s)
+            i += 1
+        }
+        assert s.tick_ms == 10
+        assert s.status.contains("100 TPS")
+        let j: u64 = 0
+        while j < 20 {
+            send(key(terminal.KEY_PAGE_DOWN, 0), mut s)
+            j += 1
+        }
+        assert s.tick_ms == 1000
+    }
+}
+
+test "ctrl+s asks about merged sets and saves base or all" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gol-save")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path: str = std.path.join(std.r#test.TempDir.path(tmp), "patterns.json")
+        // base library: one BLOCK; plus one pattern merged from a set at startup
+        let cells: Vec<Cell> = Vec.new<Cell>()
+        cells.push(Cell { x: 0, y: 0 })
+        let base: Vec<Pattern> = Vec.new<Pattern>()
+        base.push(Pattern { name: "BLOCK", cells })
+        assert patterns_write(path, base)
+        let s = sample()
+        s.patterns_path = path.clone()
+        // the in-memory library: the base BLOCK plus one merged set pattern
+        s.patterns = base
+        let extra: Vec<Cell> = Vec.new<Cell>()
+        extra.push(Cell { x: 1, y: 1 })
+        s.patterns.push(Pattern { name: "SET_ONE", cells: extra })
+        s.sets_merged = true
+        s.base_count = 1
+        // ctrl+s raises the question instead of writing
+        send(key('s', terminal.MOD_CTRL), mut s)
+        assert s.confirming_save
+        // b keeps the base library only
+        send(key('b', 0), mut s)
+        assert !s.confirming_save
+        let back: Vec<Pattern> = patterns_read(path) ?? Vec.new<Pattern>()
+        assert back.len() == 1
+        assert back[0].name == "BLOCK"
+        // the sets are still merged, so ctrl+s asks again; y writes everything
+        send(key('s', terminal.MOD_CTRL), mut s)
+        assert s.confirming_save
+        send(key('y', 0), mut s)
+        let back2: Vec<Pattern> = patterns_read(path) ?? Vec.new<Pattern>()
+        assert back2.len() == 2
+        // any other key cancels the question
+        s.sets_merged = true
+        send(key('s', terminal.MOD_CTRL), mut s)
+        assert s.confirming_save
+        send(key('q', 0), mut s)
+        assert !s.confirming_save
+        assert s.status.contains("cancelled")
     }
 }

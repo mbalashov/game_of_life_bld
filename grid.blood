@@ -160,6 +160,55 @@ pub fn Grid.get_cell_count(g: Grid) -> i64 {
     g.cells.len().to_i64()
 }
 
+// The cell list in the patterns.json repr format, used by Print in both apps.
+pub fn cells_dump(g: Grid) -> str {
+    let out: str = "["
+    let first: bool = true
+    for c in g.cells.items_view() {
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push(c.repr())
+    }
+    out.push("]")
+    out
+}
+
+// grid.py: next() — one generation; returns true when the population settled
+// (the auto-stop condition), the caller applies running/status/counter.
+pub fn step_gen(mut g: Grid, auto_stop: bool) -> bool {
+    g.step()
+    auto_stop && g.is_stable()
+}
+
+// Step every generation that is due since `last_step`: the tick source may
+// wake slower than the tick, so the due ones step at once (capped at 32 per
+// call, resynced after a long pause). Returns the step count and the new
+// last-step time; `sync` steps exactly one generation per call.
+pub fn step_due(mut g: Grid, last_step: i64, tick_ms: u64, sync: bool, auto_stop: bool) -> (u64, i64) needs { std.sys.Clock } {
+    let now: i64 = std.time.wall_ns()
+    if sync {
+        g.step()
+        return (1, now)
+    }
+    let tick_ns: i64 = tick_ms.to_i64() * 1_000_000
+    let steps: u64 = 0
+    let last: i64 = last_step
+    while now - last >= tick_ns && steps < 32 {
+        g.step()
+        last += tick_ns
+        steps += 1
+        if auto_stop && g.is_stable() {
+            return (steps, last)
+        }
+    }
+    if now - last > tick_ns * 4 {
+        last = now
+    }
+    (steps, last)
+}
+
 // grid.py: is_stable — the population stopped changing: the last diffs sum to zero
 // and their total variation is small.
 pub fn Grid.is_stable(g: Grid) -> bool {

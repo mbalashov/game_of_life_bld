@@ -140,3 +140,19 @@ test "sets load from the sets directory" {
         assert wanted == 2
     }
 }
+test "rle_cells parses a glider and rejects comment-only input" {
+    // the standard glider: .O. / ..O→ bob / 2bo / 3o  (runs prefix the symbol)
+    let text: str = "#N glider\nx = 3, y = 3\nbob$$2bo$$3o!\n"
+    let cells: Vec<Cell> = rle_cells(text) ?? Vec.new<Cell>()
+    assert cells.len() == 5
+    assert cells.contains(Cell { x: 1, y: 0 })
+    assert cells.contains(Cell { x: 2, y: 1 })
+    assert cells.contains(Cell { x: 0, y: 2 })
+    assert cells.contains(Cell { x: 1, y: 2 })
+    assert cells.contains(Cell { x: 2, y: 2 })
+    // comment and header lines only: no cells
+    let none: Vec<Cell> = rle_cells("#N nothing\n# a comment\n") ?? Vec.new<Cell>()
+    assert none.len() == 0
+    let empty: Vec<Cell> = rle_cells("") ?? Vec.new<Cell>()
+    assert empty.len() == 0
+}
