@@ -1,47 +1,51 @@
-# game of life — Blood
+# Game of Life — Blood
 
-Порт клеточного автомата Джона Конвея на язык [Blood](https://github.com/anomalyco/blood).
+A port of John Conway's Game of Life cellular automaton to the
+[Blood](https://github.com/anomalyco/blood) language.
 
-Game of Life — клеточный автомат, придуманный английским математиком Джоном Конвеем в 1970 году
+The Game of Life is a cellular automaton devised by the British mathematician
+John Conway in 1970. More info: https://en.wikipedia.org/wiki/Conway%27s_Game_of_Life
 
-Подробнее смотри: https://ru.wikipedia.org/wiki/Игра_«Жизнь»
+One grid model (`grid.blood`) and one pattern library (`patterns.blood`, with a
+`patterns.json` format compatible with the original tkinter implementation) — and two
+interfaces:
 
-Одна модель автомата (`grid.blood`) и одна библиотека шаблонов (`patterns.blood`, формат
-`patterns.json` совместим с исходной tkinter-реализацией) — два интерфейса:
+- **TUI** (`app.blood`) — terminal interface: the grid as text, keyboard and mouse;
+- **GUI** (`gui.blood`) — native window app on `pkg/ui`: a button toolbar, the grid
+  and a pattern list.
 
-- **TUI** (`app.blood`) — терминальный интерфейс: поле текстом, клавиатура и мышь;
-- **GUI** (`gui.blood`) — нативное оконное приложение на `pkg/ui`: панель кнопок, поле, список шаблонов.
+## Running
 
-## Запуск
-
-Нужны тулчейн Blood (проверен на v0.0.29) и Clang 16+.
+You need a Blood toolchain (verified on v0.0.29) and Clang 16+.
 
 ```sh
-blood test    # тесты (69: модель, шаблоны, TUI, GUI)
-blood check   # статическая проверка
-blood lint    # линтер
+blood test    # tests (69: model, patterns, TUI, GUI)
+blood check   # static check
+blood lint    # linter
 ```
 
-У пакета нет значения `entry` в `package.blood` — цель собирается явно:
+The package has no `entry` value in `package.blood` — build the target explicitly:
 
 ```sh
-# TUI (терминал)
+# TUI (terminal)
 blood build game_of_life.main -o ./life
-./life                    # библиотека шаблонов ./patterns.json
-./life my_patterns.json   # свой путь к файлу шаблонов
+./life                    # pattern library ./patterns.json
+./life my_patterns.json   # custom path to the pattern file
 
-# GUI (нативное окно)
+# GUI (native window)
 blood build game_of_life.gui.main -o ./life-gui
 ./life-gui
 ```
 
-### Рендерер GUI
+### GUI renderer
 
-`pkg/ui` рисует окно через GPU (wgpu-native + Vulkan). Сборка без рендерера возможна (headless-тесты),
-но `./life-gui` вернёт 2 с сообщением. Для окна на Linux нужны два внешних компонента:
+`pkg/ui` draws the window through the GPU (wgpu-native + Vulkan). Building without
+the renderer works (headless tests), but `./life-gui` then returns 2 with a message.
+On Linux, opening a window needs two external components:
 
-1. **wgpu-native v29** — распакуй релиз в `~/.local/wgpu-native` (нужны `include/webgpu/*.h` и
-   `lib/libwgpu_native.so`) и собери через Clang-обёртку `~/.local/wgpu-native/bin/wgpu-clang`:
+1. **wgpu-native v29** — unpack the release into `~/.local/wgpu-native` (you need
+   `include/webgpu/*.h` and `lib/libwgpu_native.so`) and build through the Clang
+   wrapper `~/.local/wgpu-native/bin/wgpu-clang`:
 
    ```sh
    #!/bin/sh
@@ -53,72 +57,81 @@ blood build game_of_life.gui.main -o ./life-gui
    BLOOD_CC="$HOME/.local/wgpu-native/bin/wgpu-clang" blood build game_of_life.gui.main -o ./life-gui
    ```
 
-2. **Vulkan ICD** — любой драйвер, видимый загрузчику. Без root: скачай пакет (`vulkan-virtio` —
-   Venus для Virtio-GPU, `vulkan-swrast` — программный lavapipe), распакуй в `~/.local/vulkan-root`,
-   пропиши абсолютные пути в `usr/share/vulkan/icd.d/*.json` и укажи их при запуске:
+2. **Vulkan ICD** — any driver the loader can see. Without root: download a package
+   (`vulkan-virtio` — Venus for Virtio-GPU, `vulkan-swrast` — the software lavapipe),
+   unpack it into `~/.local/vulkan-root`, write absolute paths into
+   `usr/share/vulkan/icd.d/*.json` and point the loader at them when running:
 
    ```sh
    VK_ICD_FILENAMES="$HOME/.local/vulkan-root/usr/share/vulkan/icd.d/lvp_icd.json" ./life-gui
    ```
 
-## Файлы
+## Files
 
-| Файл | Роль |
+| File | Role |
 | --- | --- |
-| `grid.blood` | модель: `Cell`, `Offset`, `Grid` — правила B3/S23, seed, шаблоны, детектор стабильности |
-| `patterns.blood` | библиотека шаблонов: чтение/запись `patterns.json` |
-| `app.blood` | TUI: состояние, отрисовка, обработка ввода, игровой цикл, точка входа |
-| `gui.blood` | GUI: оконное состояние, отрисовка (`pkg/ui`), обработка сообщений, таймер поколений, точка входа |
-| `grid_tests.blood` | тесты модели (`Grid`, правила B3/S23, стабильность) |
-| `patterns_tests.blood` | тесты чтения/записи `patterns.json` |
-| `app_tests.blood` | headless-тесты TUI-слоя: события и отрисованные кадры |
-| `gui_tests.blood` | headless-тесты GUI-слоя: `ui.Scene` + `ui.FakeShell` без окна |
-| `patterns.json` | библиотека шаблонов (GLIDER, GLIDER_GUN, BUNNIES, …) |
+| `grid.blood` | model: `Cell`, `Offset`, `Grid` — B3/S23 rules, seed, patterns, stability detector |
+| `patterns.blood` | pattern library: reading and writing `patterns.json` |
+| `app.blood` | TUI: state, drawing, input handling, game loop, entry point |
+| `gui.blood` | GUI: window state, drawing (`pkg/ui`), message handling, generation timer, entry point |
+| `grid_tests.blood` | model tests (`Grid`, B3/S23 rules, stability) |
+| `patterns_tests.blood` | `patterns.json` reading/writing tests |
+| `app_tests.blood` | headless TUI-layer tests: events and drawn frames |
+| `gui_tests.blood` | headless GUI-layer tests: `ui.Scene` + `ui.FakeShell` without a window |
+| `patterns.json` | pattern library (GLIDER, GLIDER_GUN, BUNNIES, …) |
 
-## Управление
+## Controls
 
-TUI и GUI имеют одинаковые клавиши; в GUI все действия дублируются кнопками панели сверху.
+The TUI and the GUI share the same keys; in the GUI every action is also a button in
+the top toolbar.
 
-| Клавиши | Действие |
+| Keys | Action |
 | --- | --- |
 | `space` | Start/Stop |
-| `n` | следующее поколение |
-| `s` | seed (случайная засевка, центр поля) |
-| `p` | placing выбранного шаблона в центр |
-| `i` | импорт шаблона из текста |
-| `P` | печать клеток в `cells.txt` |
+| `n` | next generation |
+| `s` | seed (random seeding at the view center) |
+| `p` | place the selected pattern at the center |
+| `i` | import a pattern from text |
+| `P` | print the cells to `cells.txt` |
 | `r` | reset |
-| `c` | центрирование |
+| `c` | center the view |
 | `+` / `-` | zoom in/out |
-| `[` / `]` | выбор шаблона в списке |
-| стрелки / `hjkl` | перемещение курсора (только TUI) |
-| `enter` | переключить клетку под курсором (только TUI) |
-| `,` / `.` | число клеток seed −/+ |
-| `<` / `>` | радиус seed −/+ |
-| `ctrl+t` | авто-остановка при стабильности |
-| `ctrl+s` | сохранить шаблоны в `patterns.json` |
-| `ctrl+o` | загрузить шаблоны из `patterns.json` |
-| `q` / `ctrl+c` / `esc` | выход |
+| `[` / `]` | select a pattern in the list |
+| arrows / `hjkl` | move the cursor (TUI only) |
+| `enter` | toggle the cell under the cursor (TUI only) |
+| `,` / `.` | seed cell count −/+ |
+| `<` / `>` | seed radius −/+ |
+| `ctrl+t` | auto-stop on stability |
+| `ctrl+s` | save the patterns to `patterns.json` |
+| `ctrl+o` | load the patterns from `patterns.json` |
+| `q` / `ctrl+c` / `esc` | quit |
 
-Мышь (обе версии): клик — переключить клетку (только на остановленной симуляции), перетаскивание —
-панорамирование, колесо — зум, клик по панели шаблонов — выбор.
+Mouse (both versions): click — toggle a cell (only while the simulation is stopped),
+drag — pan, wheel — zoom, click on the pattern panel — select a pattern.
 
-Импорт (`i`) — отдельная страница/экран: имя шаблона и тело. TUI: `Tab` — переключение полей,
-`enter` — новая строка, `backspace` — правка, вставка из буфера. GUI: два текстовых поля; строки тела
-разделяются `;` (вставленный много строк текст нормализуется в пробелы и тоже разбирается).
-`ctrl+s` — добавить/заменить и разместить, `esc` — отмена.
+Import (`i`) — a separate page/screen: the pattern name and its body. TUI: `Tab`
+switches fields, `enter` starts a new line, `backspace` edits, paste from the
+clipboard works. GUI: two text fields; body lines are separated by `;` (a pasted
+multi-line block is normalized to spaces and split on those too). `ctrl+s` —
+add/replace and place, `esc` — cancel.
 
-## Замечания об отрисовке и поведении
+## Notes on rendering and behavior
 
-- Поле TUI рисуется текстом: живые клетки — `█`, курсор — `▓`, оси — `┊`/`┈`. GUI-поле —
-  прямоугольники (`paint_rect`) фиксированного размера 640×480 с зумом 12..96 pt на клетку;
-  панорамирование — смещение центра в клетках.
-- `Print` пишет список клеток в `cells.txt`: в TUI/GUI запись в stdout терялась бы при выходе.
-- Кнопки Save/Load работают полностью (в исходной tkinter-версии они не работали: `save` требовал
-  аргумент пути, а обработчика `load` не существовало).
-- Частота поколений — 100 мс.
-- Детектор стабильности — по истории дельт популяции: паттерн с постоянной популяцией (например,
-  глидер) тоже останавливается авто-стопом.
+- The TUI grid is drawn as text: living cells are `█`, the cursor is `▓`, the axes
+  are `┊`/`┈`. The GUI grid is rectangles (`paint_rect`) of a fixed 640×480 size with
+  a zoom of 12..96 pt per cell; panning shifts the center in cells.
+- `Print` writes the cell list to `cells.txt`: in a TUI/GUI app a stdout write
+  would be lost on exit.
+- The Save/Load buttons work completely (in the original tkinter version they did
+  not: `save` required a path argument and there was no `load` handler).
+- The generation rate is 100 ms.
+- The stability detector works on the population delta history: a pattern with a
+  constant population (a glider, for example) also stops on auto-stop.
+
+## License
+
+MIT — see [LICENSE](LICENSE). Russian version of this README:
+[README_ru.md](README_ru.md).
 
 # TODO
- - Добавить возможность поворота шаблона при размещении на сетке
+ - Add pattern rotation when placing on the grid
